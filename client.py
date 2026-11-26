@@ -70,7 +70,7 @@ def when(e):
 
 class App:
     def __init__(self,root,store_path=None,autoconnect=True):
-        self.root=root; install_paste(root); root.title('Socialmail 0.5.1'); root.geometry('1240x850'); root.minsize(860,600)
+        self.root=root; install_paste(root); root.title('Socialmail 0.5.2'); root.geometry('1240x850'); root.minsize(860,600)
         self.brand_icon=None
         try:
             root.iconbitmap(default=str(ASSETS/'socialmail.ico'))
@@ -82,14 +82,14 @@ class App:
         if self.appearance_mode not in MODES:self.appearance_mode='system'
         self.current_theme=None;self.apply_theme()
         self.cfg=self.d.get('config',{}); self.transport=None; self.busy=False; self.jobs=queue.Queue()
-        self.waiting=[];self.active_job=None;self.completing=False;self.exclusive=False;self.pending_keys=set()
+        self.waiting=[];self.active_job=None;self.completing=False;self.exclusive=False;self.pending_keys=set();self.reconnect_attempts=0
         root.protocol('WM_DELETE_WINDOW',self.close_app)
         self.page='feed'; self.setup=None; self.photos=[]; self.status=tk.StringVar(value='Нет подключения')
         style=ttk.Style(root); style.theme_use('clam'); style.configure('TEntry',padding=7,font=FONT)
         head=tk.Frame(root,bg=WHITE,padx=22,pady=9);head.pack(fill='x')
         if self.brand_icon is not None:tk.Label(head,image=self.brand_icon,bg=WHITE,bd=0).pack(side='left',padx=(0,10))
         label(head,'Socialmail',ACCENT,size=22,bold=True).pack(side='left')
-        self.connect_button=button(head,'Подключить почту',self.settings,True);self.connect_button.pack(side='right')
+        self.connect_button=button(head,'Подключить почту',self.connect_or_settings,True);self.connect_button.pack(side='right')
         self.refresh_button=button(head,'↻ Обновить',lambda:self.sync(True));self.refresh_button.pack(side='right',padx=8)
         body=tk.Frame(root,bg=BG);body.pack(fill='both',expand=True)
         side=tk.Frame(body,bg=WHITE,width=200,padx=12,pady=16);side.pack(side='left',fill='y');side.pack_propagate(False)
@@ -203,7 +203,7 @@ class App:
         self.root.destroy()
     def require(self):
         if not self.ready():return False
-        if not self.transport:self.settings();return False
+        if not self.transport:self.connect_or_settings();return False
         return True
     def work(self,caption,task,done,failed=None,*,background=False,exclusive=False,key=None,prepare=None):
         if self.exclusive:return False
@@ -265,11 +265,23 @@ class App:
         if isinstance(ex,(TimeoutError,socket.gaierror,ConnectionError)):return 'Не удалось связаться с почтой. Проверь интернет и настройки.'
         return str(ex)
     def restore_connection(self):
-        if not self.cfg or not self.d.get('remember_mail'):return
+        if self.transport or not self.cfg or not self.d.get('remember_mail'):return False
+        if self.cfg.get('email')!=self.d.get('email'):return False
+        if self.exclusive:return True
+        if not self.account_idle():return True
         try:code=ms.get_saved(self.d['email'])
         except Exception:code=None
-        if code:self.connect(self.cfg,code,True,quiet=True)
-        else:self.status.set('Подключи почту заново: сохранённый пароль недоступен.')
+        if not code:
+            self.status.set('Сохранённый пароль недоступен. Подключи почту заново.')
+            self.reconnect_attempts=3;return False
+        self.reconnect_attempts+=1
+        self.connect(self.cfg,code,True,quiet=True)
+        return True
+    def connect_or_settings(self):
+        if self.transport:self.settings();return
+        if self.exclusive:return
+        self.reconnect_attempts=0
+        if not self.restore_connection():self.settings()
     def settings(self,migrate=False):
         if not self.account_idle():return
         if self.setup and self.setup.winfo_exists():self.setup.lift();return
@@ -280,6 +292,10 @@ class App:
         label(f,'Используй отдельный тестовый почтовый ящик. Новой регистрации нет.',MUTED,wraplength=500).pack(fill='x',pady=(6,14))
         email=tk.StringVar(value='' if migrate else self.d.get('email',''));provider=tk.StringVar(value=ms.provider_for(email.get()))
         code=tk.StringVar();save=tk.BooleanVar(value=True);manual=tk.BooleanVar(value=False)
+        saved_available=False
+        if not migrate and self.d.get('remember_mail') and self.cfg.get('email')==self.d.get('email'):
+            try:saved_available=bool(ms.get_saved(self.d['email']))
+            except Exception:pass
         def entry(text,var,secret=False):
             label(f,text,bold=True).pack(fill='x',pady=(7,2))
             e=ttk.Entry(f,textvariable=var,show='•' if secret else '');e.pack(fill='x');return e
@@ -293,6 +309,7 @@ class App:
         combo=ttk.Combobox(f,textvariable=provider,values=list(ms.PROVIDERS)+['Другая почта'],state='readonly');combo.pack(fill='x')
         password_entry=entry('Пароль приложения (не обычный пароль почты)',code,True)
         bind_paste(password_entry)
+        if saved_available:label(f,'Пароль сохранён. Для прежних параметров оставь поле пустым.',MUTED,size=10,wraplength=500).pack(fill='x',pady=(3,0))
         button(f,'Вставить пароль',lambda:paste_entry(password_entry)).pack(anchor='e',pady=(4,0))
         hint=label(f,'',MUTED,wraplength=500);hint.pack(fill='x',pady=8)
         link=button(f,'Где получить пароль?',lambda:webbrowser.open(ms.PROVIDERS[provider.get()][4]) if provider.get() in ms.PROVIDERS else None)
@@ -304,7 +321,7 @@ class App:
         def update(*_):
             p=provider.get()
             if p in ms.PROVIDERS:
-                hint.configure(text=ms.PROVIDERS[p][5]);link.configure(state='normal');adv.pack_forget();w.geometry('560x590')
+                hint.configure(text=ms.PROVIDERS[p][5]);link.configure(state='normal');adv.pack_forget();w.geometry('560x620' if saved_available else '560x590')
             else:
                 hint.configure(text='Для собственного домена выбери известный почтовый сервис, если знаешь его. Иначе нужны параметры из инструкции провайдера.')
                 link.configure(state='disabled');adv.pack(fill='x',before=submit,pady=4);w.geometry('590x760')
@@ -320,6 +337,10 @@ class App:
                 if migrate:ident.prepare(self.d,a)
                 elif self.d['email'] and a!=self.d['email']:raise ValueError('Этот профиль уже привязан к другому адресу.')
                 cfg=ms.preset(a,p) if p in ms.PROVIDERS else ms.custom(a,**{k:v.get() for k,v in fields.items()})
+                if not code.get().strip() and saved_available and not migrate and cfg==self.cfg:
+                    stored=ms.get_saved(a)
+                    if stored:
+                        self.connect(cfg,stored,save.get(),dialog=w);return
                 secret=code.get().strip()
                 if p=='Gmail':secret=secret.replace(' ','')
                 if not secret:raise ValueError('Введи пароль приложения.')
@@ -340,7 +361,7 @@ class App:
                 ident.local_move(self.d,move)
                 try:ms.forget(old)
                 except Exception:pass
-            self.cfg=cfg;self.d['email']=cfg['email'];self.d['config']=cfg;self.transport=mail
+            self.cfg=cfg;self.d['email']=cfg['email'];self.d['config']=cfg;self.transport=mail;self.reconnect_attempts=0
             remembered=False
             try:
                 if save:ms.remember(cfg['email'],code);remembered=True
@@ -356,7 +377,7 @@ class App:
                 if first and messagebox.askyesno('Резервная копия Socialmail','Сохранить зашифрованную копию профиля? Это позволит вернуть профиль при потере компьютера.',parent=self.root):self.export_identity()
                 self.sync()
         def fail(ex):
-            self.status.set('Не удалось подключить почту.')
+            self.status.set('Не удалось подключить почту: '+self.friendly(ex)+(' Повтор подключения автоматически.' if quiet and self.reconnect_attempts<3 else ''))
             if not quiet:messagebox.showerror('Подключение',self.friendly(ex),parent=dialog or self.root)
         self.work('Проверяю вход в почту (без отправки писем)…',mail.test_connection,done,fail,exclusive=True)
     def disconnect(self):
@@ -365,11 +386,13 @@ class App:
         except Exception:pass
         self.d['remember_mail']=False;self.d['auto_share']=False;self.store.save();self.transport=None;self.status.set('Почта отключена. Лента сохранена.');self.show()
     def timer(self):
-        if self.transport and not self.busy and not self.waiting and not self.exclusive:self.sync()
+        if not self.busy and not self.waiting and not self.exclusive:
+            if self.transport:self.sync()
+            elif self.reconnect_attempts<3 and not (self.setup and self.setup.winfo_exists()):self.restore_connection()
         self.root.after(45000,self.timer)
     def sync(self,manual=False):
         if not self.transport:
-            if manual:self.settings()
+            if manual:self.connect_or_settings()
             return
         if self.exclusive or 'sync' in self.pending_keys or 'sort' in self.pending_keys:
             if manual:self.status.set('Лента уже обновляется.')
