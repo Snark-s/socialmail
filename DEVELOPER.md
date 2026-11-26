@@ -52,3 +52,6 @@ examples.py generates an example locally; tests use synthetic identities and moc
 This is a draft, not a finalized standard. No end-to-end encryption, no robust multi-device synchronization, no guaranteed delivery, no fully negotiated capabilities, no formal security audit. Local working state contains an unencrypted private key. Verify security and privacy properties before production deployment. Consult the latest versioned sections of SPEC.md rather than treating older prototype notes as current requirements.
 
 Contributions are welcome: file an issue for protocol ambiguities or propose an interoperable change with tests. Avoid adding centralized dependencies that are mandatory for participation.
+
+## 0.5.3 additions
+See the latest section of [SPEC.md](SPEC.md) for signed avatars and consent-based friend-list snapshots. `avatar_codec.py` validates embedded profile images; `friend_directory.py` implements explicit permissions. A new reader does not get earlier group posts automatically: group history requires current group membership and a deliberate author selection. [FAQ](FAQ.md) explains the end-user implications.

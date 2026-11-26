@@ -10,9 +10,10 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.exceptions import InvalidSignature
 
 MIME='application/vnd.socialmail.event+json' # experimental, not registered
-KINDS={'follow','accept','unfollow','post','comment','relay','react','delete_post','delete_comment','history_request','address_move'}
+KINDS={'follow','accept','unfollow','post','comment','relay','react','delete_post','delete_comment','history_request','address_move','friend_permission','friend_list_request','friend_list','avatar'}
 LIMIT=65536
 import rich_content as rich
+import avatar_codec
 
 def b64(b): return base64.b64encode(b).decode('ascii')
 def unb(s): return base64.b64decode(s,validate=True)
@@ -39,10 +40,10 @@ def verify(e, nested=False):
     if datetime.fromisoformat(e['time']).utcoffset() is None: raise ValueError('Нет часового пояса')
     p=e['payload']; k=e['kind']
     if not isinstance(p,dict): raise ValueError('Некорректные данные')
-    if k in {'follow','accept','unfollow','comment','react','delete_comment','history_request'}:
+    if k in {'follow','accept','unfollow','comment','react','delete_comment','history_request','friend_permission','friend_list_request','friend_list'}:
         if address(e['target'])!=e['target']: raise ValueError('Нет адресата')
     elif 'target' in e: raise ValueError('Лишний адресат')
-    if k in {'follow','accept','unfollow','history_request'} and p: raise ValueError('Лишние данные')
+    if k in {'follow','accept','unfollow','history_request','friend_list_request'} and p: raise ValueError('Лишние данные')
     if k in {'post','comment'}:
         if not isinstance(p['text'],str) or (not extended and len(p['text'])>12000):raise ValueError('Длина текста')
     if k=='post':
@@ -55,6 +56,16 @@ def verify(e, nested=False):
         uuid.UUID(p['post'])
         if k=='comment' and p['parent'] is not None: uuid.UUID(p['parent'])
         if k=='react' and p['reaction'] not in {'like','unlike'}: raise ValueError('Неизвестная реакция')
+    if k=='avatar':avatar_codec.validate(p)
+    if k=='friend_permission':
+        if set(p)!={'allow'} or type(p['allow']) is not bool:raise ValueError('Неверное разрешение')
+    if k=='friend_list':
+        if nested or set(p)!={'permissions'} or not isinstance(p['permissions'],list) or len(p['permissions'])>50:raise ValueError('Неверный список друзей')
+        seen=set()
+        for grant in p['permissions']:
+            verify(grant,True)
+            if grant['kind']!='friend_permission' or not grant['payload']['allow'] or grant['target']!=e['author'] or grant['author'] in seen or grant['author'] in (e['author'],e['target']):raise ValueError('Неверное разрешение в списке')
+            seen.add(grant['author'])
     if k=='address_move':
         if set(p)!={'previous'} or address(p['previous'])!=p['previous'] or p['previous']==e['author']:raise ValueError('Некорректная смена адреса')
     if k=='delete_post':
@@ -103,6 +114,10 @@ def mail(e,to,known=None):
     elif ik=='delete_comment':body='Автор комментария попросил удалить свой комментарий '+ip['comment']+'.'
     elif k=='address_move':body='Socialmail: автор сменил почтовый адрес с '+p['previous']+' на '+e['author']+'. Проверьте цифровую подпись в клиенте.'
     elif k=='history_request':body='Читатель просит поделиться выбранными публикациями из архива. Это добровольно.'
+    elif k=='avatar':body='Socialmail: обновление аватара профиля.'
+    elif k=='friend_permission':body='Разрешение на показ адреса в списке друзей: '+('да' if p['allow'] else 'нет')+'.'
+    elif k=='friend_list_request':body='Читатель просит показать разрешённый список друзей.'
+    elif k=='friend_list':body='Список друзей, которым разрешено показывать адрес: '+', '.join(x['author'] for x in p['permissions'])
     m.set_content(body)
     if k=='post' and 'blocks' in p:
         rendered,images=rich.mail_html(p['blocks'],e['id'])

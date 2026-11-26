@@ -9,6 +9,8 @@ from protocol import address, parse
 import mail_setup as ms
 import friend_groups as fg
 import lifecycle as life
+import friend_directory as directory
+import avatar_codec
 import identity_backup as backup
 import imap_folders
 import rich_content as rich
@@ -70,7 +72,7 @@ def when(e):
 
 class App:
     def __init__(self,root,store_path=None,autoconnect=True):
-        self.root=root; install_paste(root); root.title('Socialmail 0.5.2'); root.geometry('1240x850'); root.minsize(860,600)
+        self.root=root; install_paste(root); root.title('Socialmail 0.5.3'); root.geometry('1240x850'); root.minsize(860,600)
         self.brand_icon=None
         try:
             root.iconbitmap(default=str(ASSETS/'socialmail.ico'))
@@ -442,7 +444,7 @@ class App:
             if fail:fail()
             self.status.set('Отправка не подтверждена.');messagebox.showerror('Отправка',self.friendly(ex),parent=self.root)
         k=e['kind'];p=e['payload']
-        key=('send',k,e.get('target'),p.get('post'),p.get('comment')) if k in {'follow','accept','unfollow','history_request','react','delete_post','delete_comment','address_move'} else ('relay',p['event']['id']) if k=='relay' else ('send',e['id'])
+        key=('send',k,e.get('target'),p.get('post'),p.get('comment')) if k in {'follow','accept','unfollow','history_request','react','delete_post','delete_comment','address_move','friend_permission','friend_list_request','friend_list'} else ('relay',p['event']['id']) if k=='relay' else ('send',e['id'],tuple(rs)) if k=='avatar' else ('send',e['id'])
         def prepare():
             if self.transport is not mail:raise ValueError('Подключение изменилось. Отправка отменена.')
             if any(ident.current(self.d,a)!=a for a in rs):raise ValueError('Адрес получателя изменился. Проверь адрес и отправь заново.')
@@ -489,6 +491,7 @@ class App:
         menu=tk.Menu(anchor,tearoff=False,bg=WHITE,fg=INK,activebackground=BLUE,activeforeground=ON,font=FONT)
         menu.add_command(label='Состав группы',command=lambda:self.edit_group(name))
         menu.add_command(label='Переименовать',command=lambda:self.rename_group(name))
+        menu.add_command(label='Поделиться историей группы',command=lambda:self.share_group_history(name))
         menu.add_separator()
         menu.add_command(label='Удалить группу',command=lambda:self.delete_group(name))
         try:menu.tk_popup(x,y)
@@ -512,7 +515,7 @@ class App:
         except ValueError as ex:messagebox.showerror('Группа',str(ex),parent=self.root)
     def delete_group(self,name):
         if not self.ready():return
-        if not messagebox.askyesno('Удалить группу','Удалить вкладку «'+name+'»? Подписки и публикации сохранятся.',parent=self.root):return
+        if not messagebox.askyesno('Удалить группу','Удалить вкладку «'+name+'»? Подписки и публикации сохранятся в общей ленте, но история удалённой группы больше не будет доступна для рассылки.',parent=self.root):return
         fg.remove(self.d,name)
         if self.active_group==name:self.active_group=''
         self.store.save();self.show()
@@ -612,15 +615,30 @@ class App:
         if not messagebox.askyesno('История','Попросить '+a+' поделиться старыми публикациями? Автор сам выберет, что отправить.',parent=self.root):return
         e=self.store.make('history_request',{},a)
         self.deliver(e,[a],lambda ok:self.store.record(e) if ok else None,'Запрашиваю историю…')
-    def share_history(self,request):
+    def share_group_history(self,name):
         if not self.require():return
-        reader=ident.current(self.d,request['author'])
-        posts=life.archive(self.d,reader)
+        readers=fg.recipients(self.d,'group',name)
+        if not readers:messagebox.showinfo('История группы','Сначала добавь в группу подтверждённого подписчика.',parent=self.root);return
+        w=tk.Toplevel(self.root);w.title('История группы: '+name);w.geometry('500x350');w.configure(bg=WHITE);w.transient(self.root);w.grab_set()
+        f=tk.Frame(w,bg=WHITE,padx=18,pady=14);f.pack(fill='both',expand=True)
+        label(f,'Кому показать историю?',size=18,bold=True).pack(fill='x')
+        label(f,'Только подписчикам этой группы. Затем выбери конкретные записи.',MUTED,wraplength=450).pack(fill='x',pady=8)
+        box=tk.Listbox(f,exportselection=False,bg=BG,fg=INK,font=FONT);box.pack(fill='both',expand=True)
+        for a in readers:box.insert('end',a)
+        box.selection_set(0)
+        def choose():
+            if not box.curselection():return
+            reader=readers[box.curselection()[0]];w.destroy();self.share_history(None,reader=reader,group=name)
+        button(f,'Выбрать публикации',choose,True).pack(anchor='e',pady=8)
+    def share_history(self,request,reader=None,group=None):
+        if not self.require():return
+        reader=ident.current(self.d,request['author'] if request else reader)
+        posts=life.archive(self.d,reader,group)
         if not posts:
             messagebox.showinfo('История','Нет новых для этого читателя публикаций в локальном архиве.',parent=self.root);return
         w=tk.Toplevel(self.root);w.title('Поделиться историей');w.geometry('660x540');w.configure(bg=WHITE);w.transient(self.root);w.grab_set()
         f=tk.Frame(w,bg=WHITE,padx=18,pady=14);f.pack(fill='both',expand=True)
-        label(f,'Поделиться историей',size=18,bold=True).pack(fill='x')
+        label(f,'История группы: '+group if group else 'Поделиться историей',size=18,bold=True).pack(fill='x')
         label(f,'Читатель: '+reader+'\nВыбери до 10 публикаций, которые разрешаешь ему прочитать. Старые комментарии и реакции не отправляются.',MUTED,wraplength=590).pack(fill='x',pady=8)
         box=tk.Listbox(f,selectmode='multiple',exportselection=False,font=FONT,bg=BG,fg=INK,selectbackground=BLUE,selectforeground=ON)
         box.pack(fill='both',expand=True)
@@ -636,7 +654,7 @@ class App:
             chosen=[posts[i] for i in box.curselection()]
             if not 1<=len(chosen)<=10:
                 messagebox.showwarning('История','Выбери от 1 до 10 публикаций.',parent=w);return
-            allowed={p['id'] for p in life.archive(self.d,reader)}
+            allowed={p['id'] for p in life.archive(self.d,reader,group)}
             if any(p['id'] not in allowed for p in chosen):
                 messagebox.showwarning('История','Архив или подписка изменились. Открой окно заново.',parent=w);return
             mail=self.transport
@@ -648,22 +666,67 @@ class App:
                     self.d.setdefault('history_grants',{}).setdefault(pid,{})[reader]=datetime.now(timezone.utc).isoformat()
                     # Do not disclose discussion events already stored before granting archive access.
                     self.d['sent'].extend(x['id']+'|'+reader for x in self.d['events'].values() if x['kind'] in {'comment','react','delete_comment'} and x['payload']['post']==pid)
-                if ok and not errors:self.d['seen'].append(request['id'])
+                if request and ok and not errors:self.d['seen'].append(request['id'])
                 self.store.save()
                 if w.winfo_exists():w.destroy()
                 self.status.set(f'История: принято почтой {len(ok)}, ошибок {len(errors)}.');self.show('friends')
                 if errors:messagebox.showwarning('История','Часть публикаций не отправлена. Запрос сохранён.',parent=self.root)
             def check_history():
-                if self.transport is not mail or any(p['id'] not in {x['id'] for x in life.archive(self.d,reader)} for p in chosen):raise ValueError('Архив или подписка изменились. Выбери публикации заново.')
+                if self.transport is not mail or any(p['id'] not in {x['id'] for x in life.archive(self.d,reader,group)} for p in chosen):raise ValueError('Архив или подписка изменились. Выбери публикации заново.')
                 return lambda:mail.send_archive(chosen,reader)
-            self.work('Отправляю выбранную историю…',lambda:mail.send_archive(chosen,reader),done,key=('history',request['id']),prepare=check_history)
+            self.work('Отправляю выбранную историю…',lambda:mail.send_archive(chosen,reader),done,key=('history',reader,group),prepare=check_history)
         button(f,'Отправить выбранное',send,True).pack(anchor='e',pady=6)
     def dismiss_history(self,e):
         if not self.ready():return
         self.d['seen'].append(e['id']);self.store.save();self.show('friends')
+    def avatar_event(self,email):
+        email=ident.current(self.d,email)
+        own=email==self.d.get('email')
+        candidates=[e for e in self.d['events'].values() if e['kind']=='avatar' and ident.current(self.d,e['author'])==email and (ident.own(self.d,e) if own else e['key']==self.d['pins'].get(email))]
+        return max(candidates,key=lambda e:(e['payload']['revision'],e['id']),default=None)
+    def send_avatar(self,e,readers):
+        if not self.transport:return
+        readers=sorted(set(readers))
+        for start in range(0,len(readers),20):
+            batch=readers[start:start+20]
+            def guard(batch=batch):
+                if self.avatar_event(self.d['email'])!=e or any(self.d['followers'].get(a)!='active' for a in batch):raise ValueError('Аватар или подписка изменились.')
+            self.deliver(e,batch,lambda ok:None,'Передаю аватар…',guard=guard)
+    def choose_avatar(self,remove=False):
+        if not self.ready() or not self.d.get('email'):return
+        try:
+            if remove:img=''
+            else:
+                path=filedialog.askopenfilename(parent=self.root,title='Выбрать аватар',filetypes=[('Изображения','*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff'),('Все файлы','*.*')])
+                if not path:return
+                img=avatar_codec.encode(path)
+            readers=fg.recipients(self.d,'all')
+            if not messagebox.askyesno('Аватар',('Убрать аватар?' if remove else 'Установить аватар?')+' Подтверждённые читатели смогут получить его копию по почте.',parent=self.root):return
+            previous=self.avatar_event(self.d['email'])
+            rev=max(int(datetime.now(timezone.utc).timestamp()*1000000),1+(previous['payload']['revision'] if previous else 0))
+            e=self.store.make('avatar',{'image':img,'revision':rev});self.store.record(e)
+            self.show('profile')
+            if readers and not self.transport:self.status.set('Аватар сохранён. После подключения нажми «Обновить аватар у друзей».')
+            elif readers:self.send_avatar(e,readers)
+        except Exception as ex:messagebox.showerror('Аватар',str(ex),parent=self.root)
+    def resend_avatar(self):
+        if not self.require():return
+        e=self.avatar_event(self.d['email'])
+        if not e:return
+        if e['author']!=self.d['email']:
+            e=self.store.make('avatar',{'image':e['payload']['image'],'revision':e['payload']['revision']+1});self.store.record(e)
+        self.send_avatar(e,fg.recipients(self.d,'all'))
     def avatar(self,parent,email,size=44):
         initial=(email.split('@')[0][:2] or 'Я').upper()
         a=tk.Canvas(parent,width=size,height=size,bg=WHITE,highlightthickness=0)
+        e=self.avatar_event(email)
+        if e and e['payload']['image']:
+            try:
+                from PIL import Image,ImageDraw,ImageTk
+                im=avatar_codec.decode(e['payload']['image']).resize((size,size),Image.Resampling.LANCZOS).convert('RGBA')
+                mask=Image.new('L',(size,size));ImageDraw.Draw(mask).ellipse((0,0,size-1,size-1),fill=255);im.putalpha(mask)
+                a.photo=ImageTk.PhotoImage(im,master=a);a.create_image(size/2,size/2,image=a.photo);return a
+            except Exception:pass
         a.create_oval(1,1,size-1,size-1,fill=BLUE,outline='')
         a.create_text(size/2,size/2,text=initial,fill=ON,font=('Segoe UI',12,'bold'))
         return a
@@ -764,7 +827,7 @@ class App:
             shown[:]=rs
             text=f'Получателей: {len(rs)}'
             if mode=='private':text='Запись останется только на этом устройстве.'
-            elif not rs:text+=' · нет подтверждённых читателей; отправка недоступна.'
+            elif not rs:text+=' · запись сохранится в выбранной аудитории; историю можно будет отправить позднее.'
             else:text+=' · '+', '.join(rs)
             if mode=='group':text+='\nНазвание группы и список получателей не передаются.'
             info.configure(text=text)
@@ -775,7 +838,6 @@ class App:
                 mode,name=choices[audience.current()];rs=fg.recipients(self.d,mode,name)
                 if rs!=shown:
                     update_audience();messagebox.showinfo('Аудитория','Состав получателей изменился. Проверь список и нажми ещё раз.',parent=w);return
-                if mode!='private' and not rs:raise ValueError('Нет подтверждённых читателей. Выбери другую группу или «Только я».')
                 e=self.store.make('post',rich.payload(editor.blocks()))
                 def done(ok):
                     if rs and not ok:
@@ -831,6 +893,64 @@ class App:
         def fail():
             self.d['auto_share']=False;self.store.save();self.show(keep=True)
         self.deliver(wrapper,rs,done,'Передаю комментарий читателям…',fail)
+    def directory_permission(self,a):
+        if not self.require() or not directory.related(self.d,a):return
+        allow=not directory.own_permission(self.d,a)
+        msg=('Разрешить '+a+' показывать твой email своим подтверждённым читателям в списке друзей? Это не раскрывает твою почту другим автоматически.' if allow else 'Отозвать разрешение для '+a+'? Ранее отправленные списки останутся у получателей.')
+        if not messagebox.askyesno('Видимость моего адреса',msg,parent=self.root):return
+        e=self.store.make('friend_permission',{'allow':allow},a)
+        def done(ok):
+            if ok:self.store.record(e);self.show('friends')
+        self.deliver(e,[a],done,'Отправляю разрешение…')
+    def view_directory(self,a):
+        if not self.ready():return
+        w=tk.Toplevel(self.root);w.title('Друзья: '+a);w.geometry('540x480');w.configure(bg=WHITE);w.transient(self.root)
+        f=tk.Frame(w,bg=WHITE,padx=20,pady=18);f.pack(fill='both',expand=True)
+        label(f,'Друзья пользователя',size=19,bold=True).pack(fill='x')
+        self.avatar(f,a,80).pack(anchor='w',pady=4)
+        label(f,a,MUTED).pack(fill='x',pady=(3,12))
+        snapshot=directory.snapshot(self.d,a)
+        if snapshot:
+            label(f,'Получен список от '+when(snapshot)+'. Может быть неактуален.',MUTED,wraplength=470).pack(fill='x')
+            for grant in snapshot['payload']['permissions']:
+                row=tk.Frame(f,bg=WHITE);row.pack(fill='x',pady=4)
+                label(row,grant['author'],wraplength=360).pack(side='left')
+                def copy(email=grant['author']):
+                    self.root.clipboard_clear();self.root.clipboard_append(email)
+                button(row,'Копировать',copy).pack(side='right')
+            if not snapshot['payload']['permissions']:label(f,'Автор поделился пустым списком.',MUTED).pack(fill='x',pady=8)
+        else:label(f,'Автор ещё не поделился списком. Ты можешь попросить его показать разрешённые контакты.',MUTED,wraplength=470).pack(fill='x',pady=8)
+        def request():
+            if not self.require() or self.d['following'].get(a)!='active':return
+            e=self.store.make('friend_list_request',{},a)
+            self.deliver(e,[a],lambda ok:self.store.record(e) if ok else None,'Запрашиваю список друзей…')
+        button(f,'Запросить / обновить список',request,True).pack(anchor='w',pady=10)
+    def share_directory(self,request):
+        if not self.require():return
+        reader=request['author'];grants=directory.available(self.d,reader)
+        w=tk.Toplevel(self.root);w.title('Поделиться списком друзей');w.geometry('540x480');w.configure(bg=WHITE);w.transient(self.root);w.grab_set()
+        f=tk.Frame(w,bg=WHITE,padx=20,pady=16);f.pack(fill='both',expand=True)
+        label(f,'Показать список друзей',size=18,bold=True).pack(fill='x')
+        label(f,'Получатель: '+reader+'\nВыбери контакты, которые разрешили показ своего адреса. Можно отправить пустой список.',MUTED,wraplength=470).pack(fill='x',pady=8)
+        box=tk.Listbox(f,selectmode='multiple',exportselection=False,bg=BG,fg=INK,font=FONT);box.pack(fill='both',expand=True)
+        for grant in grants:box.insert('end',grant['author'])
+        if not grants:label(f,'Нет контактов с разрешением на показ адреса.',MUTED).pack(fill='x',pady=6)
+        def send():
+            if not self.require():return
+            chosen=[grants[i] for i in box.curselection()]
+            if len(chosen)>50:messagebox.showwarning('Друзья','Выбери не более 50 контактов.',parent=w);return
+            def check():
+                if self.d['followers'].get(reader)!='active' or request['id'] in self.d['seen'] or any(x not in directory.available(self.d,reader) for x in chosen):raise ValueError('Разрешения изменились. Открой список заново.')
+            try:check()
+            except ValueError as ex:messagebox.showwarning('Друзья',str(ex),parent=w);return
+            e=self.store.make('friend_list',{'permissions':chosen},reader)
+            def done(ok):
+                if ok:
+                    self.store.record(e);self.d['seen'].append(request['id']);self.store.save()
+                    if w.winfo_exists():w.destroy()
+                    self.show('friends')
+            self.deliver(e,[reader],done,'Отправляю список друзей…',guard=check)
+        button(f,'Отправить выбранное',send,True).pack(anchor='e',pady=8)
     def render_friends(self):
         self.title('Друзья','Подписки и личные группы. Никто кроме тебя не видит твои списки.')
         self.group_tabs()
@@ -847,25 +967,37 @@ class App:
                 row=tk.Frame(c,bg=WHITE);row.pack(fill='x',pady=4);label(row,e['author']).pack(side='left')
                 button(row,'Выбрать публикации',lambda q=e:self.share_history(q),True).pack(side='right')
                 button(row,'Отклонить',lambda q=e:self.dismiss_history(q)).pack(side='right',padx=5)
+        directory_requests=directory.requests(self.d)
+        if directory_requests:
+            c=self.card();label(c,'Запросы списка друзей · '+str(len(directory_requests)),size=15,bold=True).pack(fill='x')
+            for e in directory_requests:
+                row=tk.Frame(c,bg=WHITE);row.pack(fill='x',pady=4);label(row,e['author']).pack(side='left')
+                button(row,'Выбрать контакты',lambda q=e:self.share_directory(q),True).pack(side='right')
+                button(row,'Отклонить',lambda q=e:self.dismiss(q)).pack(side='right',padx=4)
         c=self.card();label(c,'Кого я читаю',size=15,bold=True).pack(fill='x')
         people=fg.members(self.d,self.active_group)
         if not people:label(c,'В этом списке пока никого.',MUTED).pack(fill='x',pady=5)
         for a,s in self.d['following'].items():
             if a not in people:continue
             row=tk.Frame(c,bg=WHITE);row.pack(fill='x',pady=4)
+            self.avatar(row,a,34).pack(side='left',padx=(0,8))
             left=tk.Frame(row,bg=WHITE);left.pack(side='left',fill='x',expand=True)
             label(left,a+(' · ждём подтверждения' if s=='pending' else ''),wraplength=350).pack(fill='x')
             names=[n for n in fg.groups(self.d) if a in fg.members(self.d,n)]
             if names:label(left,' · '.join(names),MUTED,size=10,wraplength=350).pack(fill='x')
             button(row,'Отписаться',lambda addr=a:self.unfollow(addr)).pack(side='right')
             button(row,'В группы',lambda addr=a:self.edit_contact_groups(addr)).pack(side='right',padx=5)
-            if s=='active':button(row,'История',lambda addr=a:self.request_history(addr)).pack(side='right')
+            if s=='active':
+                button(row,'История',lambda addr=a:self.request_history(addr)).pack(side='right')
+                button(row,'Друзья',lambda addr=a:self.view_directory(addr)).pack(side='right',padx=4)
+                button(left,'Мой адрес: '+('виден' if directory.own_permission(self.d,a) else 'скрыт'),lambda addr=a:self.directory_permission(addr)).pack(anchor='w',pady=3)
         c=self.card();label(c,'Мои читатели',size=15,bold=True).pack(fill='x')
         readers=[a for a in self.d['followers'] if a in people]
         if not readers:label(c,'Пока никого.',MUTED).pack(fill='x',pady=5)
         for a in readers:
             row=tk.Frame(c,bg=WHITE);row.pack(fill='x',pady=4);label(row,a).pack(side='left');button(row,'Убрать',lambda addr=a:self.remove_follower(addr)).pack(side='right')
             button(row,'В группы',lambda addr=a:self.edit_contact_groups(addr)).pack(side='right',padx=5)
+            if self.d['followers'].get(a)=='active':button(row,'Мой адрес: '+('виден' if directory.own_permission(self.d,a) else 'скрыт'),lambda addr=a:self.directory_permission(addr)).pack(side='right',padx=4)
     def follow(self):
         if not self.require():return
         a=simpledialog.askstring('Подписка','Почтовый адрес человека',parent=self.root)
@@ -884,7 +1016,10 @@ class App:
         except Exception as ex:messagebox.showerror('Подписка',str(ex),parent=self.root);return
         a=e['author'];reply=self.store.make('accept',{},a)
         def done(ok):
-            if ok:self.store.pin(e);self.d['followers'][a]='active';self.d['seen'].append(e['id']);self.store.save();self.show('friends')
+            if ok:
+                self.store.pin(e);self.d['followers'][a]='active';self.d['seen'].append(e['id']);self.store.save();self.show('friends')
+                av=self.avatar_event(self.d['email'])
+                if av and av['author']==self.d['email'] and av['payload']['image']:self.send_avatar(av,[a])
         self.deliver(reply,[a],done)
     def dismiss(self,e):
         if not self.ready():return
@@ -909,7 +1044,15 @@ class App:
             self.store.save();self.show('friends')
     def render_profile(self):
         self.title('Мой профиль','Твой почтовый адрес — твой адрес в социальной сети.')
-        c=self.card();label(c,self.d['email'] or 'Почта ещё не подключена',size=18,bold=True).pack(fill='x')
+        c=self.card();top=tk.Frame(c,bg=WHITE);top.pack(fill='x')
+        self.avatar(top,self.d['email'] or 'Я',96).pack(side='left',padx=(0,16))
+        info=tk.Frame(top,bg=WHITE);info.pack(side='left',fill='x',expand=True)
+        label(info,self.d['email'] or 'Почта ещё не подключена',size=18,bold=True).pack(fill='x')
+        if self.d['email']:
+            button(info,'Выбрать аватар',self.choose_avatar,True).pack(anchor='w',pady=4)
+            if self.avatar_event(self.d['email']):
+                button(info,'Убрать аватар',lambda:self.choose_avatar(True)).pack(anchor='w',pady=3)
+                button(info,'Обновить аватар у друзей',self.resend_avatar).pack(anchor='w',pady=3)
         label(c,f"Читаю: {len(self.d['following'])}   ·   Читателей: {len(self.d['followers'])}",MUTED).pack(fill='x',pady=8)
         if self.d['email']:button(c,'Скопировать мой адрес',lambda:(self.root.clipboard_clear(),self.root.clipboard_append(self.d['email']))).pack(anchor='w')
         for p in sorted((e for e in self.d['events'].values() if e['kind']=='post' and ident.own(self.d,e) and not life.deleted(self.d,e)),key=lambda e:e['time'],reverse=True):self.post_card(p)

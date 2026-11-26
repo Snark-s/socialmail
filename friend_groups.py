@@ -26,10 +26,15 @@ def rename(d,old,raw):
     name=name_for(d,raw,old)
     if name!=old:
         d['friend_groups']={name if n==old else n:v for n,v in groups(d).items()}
+        for scope in d.get('post_scopes',{}).values():
+            if scope.get('mode')=='group' and scope.get('group')==old:scope['group']=name
     return name
 
 def remove(d,name):
     groups(d).pop(name,None)
+    for scope in d.get('post_scopes',{}).values():
+        if scope.get('mode')=='group' and scope.get('group')==name:
+            scope['group']=None;scope['removed_group']=name
 
 def contacts(d):
     return set(d.get('following',{})) | set(d.get('followers',{}))
@@ -64,7 +69,7 @@ def forget_contact(d,email):
 
 def visible_posts(d,name=ALL):
     authors=members(d,name)
-    return [e for e in d.get('events',{}).values()
+    return [e for pid,e in d.get('events',{}).items()
             if e['kind']=='post' and
-            ((not name and current(d,e['author'])==d.get('email')) or
+            ((current(d,e['author'])==d.get('email') and (not name or (d.get('post_scopes',{}).get(pid,{}).get('mode')=='group' and d.get('post_scopes',{}).get(pid,{}).get('group')==name))) or
              (current(d,e['author']) in authors and d.get('following',{}).get(current(d,e['author']))=='active'))]

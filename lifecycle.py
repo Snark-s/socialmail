@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """Signed removal requests and voluntary archive sharing."""
 from address_identity import current
+import friend_groups as fg
 
 def deleted(d,e):
     if e['kind'] not in ('post','comment'):return False
@@ -16,6 +17,11 @@ def may_relay(d,e,reader):
     from datetime import datetime
     grant=d.get('history_grants',{}).get(e['payload']['post'],{}).get(reader)
     return grant is None or datetime.fromisoformat(e['time'])>=datetime.fromisoformat(grant)
-def archive(d,reader):
+def archive(d,reader,group=None):
     if d['followers'].get(reader)!='active':return []
-    return sorted([e for e in d['events'].values() if e['kind']=='post' and e['author']==d['email'] and not deleted(d,e) and d.get('post_scopes',{}).get(e['id'],{}).get('mode','all')=='all' and reader not in d.get('audiences',{}).get(e['id'],[])],key=lambda e:(e['time'],e['id']),reverse=True)
+    if group is not None and (group not in fg.groups(d) or reader not in fg.members(d,group)):return []
+    def allowed(e):
+        scope=d.get('post_scopes',{}).get(e['id'],{})
+        if group is None:return scope.get('mode','all')=='all'
+        return scope.get('mode')=='group' and scope.get('group')==group
+    return sorted([e for e in d['events'].values() if e['kind']=='post' and e['author']==d['email'] and not deleted(d,e) and allowed(e) and reader not in d.get('audiences',{}).get(e['id'],[])],key=lambda e:(e['time'],e['id']),reverse=True)

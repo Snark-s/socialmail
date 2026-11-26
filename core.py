@@ -43,6 +43,14 @@ class Store:
             if old and (old['kind']!='post' or ident.current(d,old['author'])!=a or old['key']!=e['key']):return False
         elif k=='history_request':
             if d['followers'].get(a)!='active' or d['pins'].get(a)!=e['key']:return False
+        elif k=='avatar':
+            if e['author']!=a or d['following'].get(a)!='active' or d['pins'].get(a)!=e['key']:return False
+        elif k=='friend_permission':
+            if e['author']!=a or e.get('target')!=me or (d['following'].get(a)!='active' and d['followers'].get(a)!='active') or d['pins'].get(a)!=e['key']:return False
+        elif k=='friend_list_request':
+            if e['author']!=a or e.get('target')!=me or d['followers'].get(a)!='active' or d['pins'].get(a)!=e['key']:return False
+        elif k=='friend_list':
+            if e['author']!=a or e.get('target')!=me or d['following'].get(a)!='active' or d['pins'].get(a)!=e['key']:return False
         elif k=='delete_comment':
             post=d['events'].get(p['post']);old=d['events'].get(p['comment'])
             if not post or post['kind']!='post' or ident.current(d,post['author'])!=me or a not in d.get('audiences',{}).get(p['post'],[]) or d['pins'].get(a)!=e['key']:return False
