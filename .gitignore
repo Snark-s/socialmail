@@ -1,0 +1,22 @@
+# Local runtime, credentials and private material
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.socialmail/
+state.json
+state.tmp
+*.identity
+*.archive
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.eml
+*.log
+LETTER-EMILE.md
+ANNOUNCEMENT.md
+build/
+dist/

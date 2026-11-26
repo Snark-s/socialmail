@@ -1,0 +1,928 @@
+﻿# SPDX-License-Identifier: MPL-2.0
+import tkinter as tk
+from tkinter import ttk, simpledialog, messagebox, filedialog
+from pathlib import Path
+from datetime import datetime, timezone
+import queue, threading, webbrowser, io, urllib.request, urllib.parse
+from core import Store, Mail
+from protocol import address, parse
+import mail_setup as ms
+import friend_groups as fg
+import lifecycle as life
+import identity_backup as backup
+import imap_folders
+import rich_content as rich
+from block_editor import Editor
+import address_identity as ident
+
+from appearance import PALETTES, MODES, resolve
+globals().update(PALETTES['light'])
+FONT=('Segoe UI',11)
+ASSETS=Path(__file__).resolve().parent/'assets'
+
+def set_app_identity():
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('Socialmail.Desktop')
+    except (AttributeError,OSError):pass
+
+def label(parent,text='',color=None,bg=None,size=11,bold=False,**kw):
+    return tk.Label(parent,text=text,fg=color or INK,bg=bg or WHITE,font=('Segoe UI',size,'bold' if bold else 'normal'),anchor='w',justify='left',**kw)
+def button(parent,text,fn,primary=False):
+    return tk.Button(parent,text=text,command=fn,relief='flat',bd=0,padx=13,pady=8,
+                     font=FONT,bg=BLUE if primary else BUTTON,fg=ON if primary else INK,
+                     activebackground=BLUE if primary else HOVER,activeforeground=ON if primary else INK,cursor='hand2')
+def paste_entry(widget):
+    try:
+        if str(widget.cget('state')) in ('disabled','readonly'):return 'break'
+        if isinstance(widget,ttk.Entry) and widget.instate(('disabled',)):return 'break'
+        if isinstance(widget,ttk.Entry) and widget.instate(('readonly',)):return 'break'
+        text=widget.clipboard_get()
+        if isinstance(widget,tk.Text):
+            if widget.tag_ranges('sel'):widget.delete('sel.first','sel.last')
+            widget.insert('insert',text.replace('\r\n','\n').replace('\r','\n'))
+        else:
+            text=text.replace('\r','').replace('\n','')
+            if widget.selection_present():widget.delete('sel.first','sel.last')
+            widget.insert('insert',text)
+    except tk.TclError:pass
+    return 'break'
+def paste_shortcut(e):
+    if e.keycode==86 or e.keysym.lower() in ('v','cyrillic_em'):
+        return paste_entry(e.widget)
+def bind_paste(widget):
+    widget.bind('<Control-KeyPress>',paste_shortcut)
+    widget.bind('<Control-v>',lambda e:paste_entry(e.widget))
+    widget.bind('<Control-V>',lambda e:paste_entry(e.widget))
+    widget.bind('<Shift-Insert>',lambda e:paste_entry(e.widget))
+    widget.bind('<<Paste>>',lambda e:paste_entry(e.widget))
+def install_paste(root):
+    # Class bindings also cover fields in standard Tk dialogs created later.
+    for cls in ('Entry','TEntry','TCombobox','Text','Spinbox','TSpinbox'):
+        root.bind_class(cls,'<Control-KeyPress>',paste_shortcut)
+        for seq in ('<Control-v>','<Control-V>','<Shift-Insert>','<<Paste>>'):
+            root.bind_class(cls,seq,lambda e:paste_entry(e.widget))
+def clear(parent):
+    for w in parent.winfo_children(): w.destroy()
+def when(e):
+    try:return datetime.fromisoformat(e['time']).astimezone().strftime('%d.%m.%Y  %H:%M')
+    except Exception:return e['time']
+
+class App:
+    def __init__(self,root,store_path=None,autoconnect=True):
+        self.root=root; install_paste(root); root.title('Socialmail 0.5.0'); root.geometry('1240x850'); root.minsize(860,600)
+        self.brand_icon=None
+        try:
+            root.iconbitmap(default=str(ASSETS/'socialmail.ico'))
+            self.brand_icon=tk.PhotoImage(master=root,file=str(ASSETS/'icon_40.png'))
+        except tk.TclError:pass
+        self.store=Store(store_path or Path.home()/'.socialmail'/'state.json'); self.d=self.store.d
+        fg.groups(self.d);self.active_group=''
+        self.appearance_mode=self.d.get('appearance','system')
+        if self.appearance_mode not in MODES:self.appearance_mode='system'
+        self.current_theme=None;self.apply_theme()
+        self.cfg=self.d.get('config',{}); self.transport=None; self.busy=False; self.jobs=queue.Queue()
+        self.page='feed'; self.setup=None; self.photos=[]; self.status=tk.StringVar(value='Нет подключения')
+        style=ttk.Style(root); style.theme_use('clam'); style.configure('TEntry',padding=7,font=FONT)
+        head=tk.Frame(root,bg=WHITE,padx=22,pady=9);head.pack(fill='x')
+        if self.brand_icon is not None:tk.Label(head,image=self.brand_icon,bg=WHITE,bd=0).pack(side='left',padx=(0,10))
+        label(head,'Socialmail',ACCENT,size=22,bold=True).pack(side='left')
+        self.connect_button=button(head,'Подключить почту',self.settings,True);self.connect_button.pack(side='right')
+        self.refresh_button=button(head,'↻ Обновить',lambda:self.sync(True));self.refresh_button.pack(side='right',padx=8)
+        body=tk.Frame(root,bg=BG);body.pack(fill='both',expand=True)
+        side=tk.Frame(body,bg=WHITE,width=200,padx=12,pady=16);side.pack(side='left',fill='y');side.pack_propagate(False)
+        self.nav={}
+        for key,name in [('feed','⌂   Лента'),('friends','♧   Друзья'),('profile','◉   Мой профиль'),('settings','⚙   Настройки')]:
+            self.nav[key]=button(side,name,lambda p=key:self.show(p));self.nav[key].configure(anchor='w',pady=11);self.nav[key].pack(fill='x',pady=3)
+        button(side,'＋  Написать',self.compose,True).pack(fill='x',pady=(22,0))
+        label(side,'Только твои подписки.\nБез рекомендаций.\nБез рекламы.',MUTED,wraplength=180).pack(side='bottom',fill='x')
+        area=tk.Frame(body,bg=BG);area.pack(side='left',fill='both',expand=True)
+        self.canvas=tk.Canvas(area,bg=BG,highlightthickness=0)
+        scroll=ttk.Scrollbar(area,orient='vertical',command=self.canvas.yview);scroll.pack(side='right',fill='y')
+        self.canvas.pack(side='left',fill='both',expand=True);self.canvas.configure(yscrollcommand=scroll.set)
+        self.content=tk.Frame(self.canvas,bg=BG,padx=20,pady=20)
+        self.win=self.canvas.create_window((0,0),window=self.content,anchor='nw')
+        self.content.bind('<Configure>',lambda _:self.canvas.configure(scrollregion=self.canvas.bbox('all')))
+        self.canvas.bind('<Configure>',self.layout_feed)
+        self.root.bind_all('<MouseWheel>',self.wheel)
+        foot=tk.Frame(root,bg=WHITE,padx=16,pady=8);foot.pack(fill='x',side='bottom')
+        tk.Label(foot,textvariable=self.status,fg=MUTED,bg=WHITE,font=('Segoe UI',10),anchor='w').pack(fill='x')
+        self.show('feed');self.root.after(100,self.poll_jobs);self.root.after(45000,self.timer);self.root.after(1500,self.theme_timer)
+        if autoconnect:self.root.after(250,self.restore_connection)
+    def apply_theme(self):
+        new=resolve(self.appearance_mode)
+        if new==self.current_theme:return
+        old=PALETTES[self.current_theme or 'light'];palette=PALETTES[new]
+        mapping={old[k]:palette[k] for k in old}
+        globals().update(palette);self.current_theme=new
+        style=ttk.Style(self.root);style.theme_use('clam')
+        style.configure('.',background=WHITE,foreground=INK,fieldbackground=BG,bordercolor=LINE,
+                        lightcolor=LINE,darkcolor=LINE,troughcolor=BG,selectbackground=BLUE,selectforeground=ON)
+        style.configure('TEntry',padding=7,font=FONT,fieldbackground=BG,foreground=INK,insertcolor=INK)
+        style.configure('TCombobox',fieldbackground=BG,foreground=INK,arrowcolor=INK)
+        style.map('TCombobox',fieldbackground=[('readonly',BG)],foreground=[('readonly',INK)])
+        style.map('TEntry',fieldbackground=[('readonly',WHITE),('disabled',WHITE)],foreground=[('disabled',MUTED)])
+        style.configure('TRadiobutton',background=WHITE,foreground=INK,indicatorcolor=BG)
+        style.map('TRadiobutton',background=[('active',BUTTON)],indicatorcolor=[('selected',BLUE)])
+        style.configure('TNotebook',background=BG,borderwidth=0,tabmargins=(0,0,0,0))
+        style.configure('TNotebook.Tab',background=BUTTON,foreground=INK,padding=(14,9),font=FONT,expand=(0,0,0,0))
+        style.map('TNotebook.Tab',background=[('selected',BLUE),('active',HOVER)],foreground=[('selected',ON)],
+                  padding=[('selected',(14,9)),('!selected',(14,9))],
+                  expand=[('selected',(0,0,0,0)),('!selected',(0,0,0,0))])
+        style.configure('Vertical.TScrollbar',background=BUTTON,arrowcolor=INK,troughcolor=BG)
+        style.map('Vertical.TScrollbar',background=[('active',HOVER)])
+        self.root.option_add('*TCombobox*Listbox.background',BG)
+        self.root.option_add('*TCombobox*Listbox.foreground',INK)
+        self.root.option_add('*TCombobox*Listbox.selectBackground',BLUE)
+        self.root.option_add('*TCombobox*Listbox.selectForeground',ON)
+        self.root.option_add('*Dialog.background',WHITE)
+        self.root.option_add('*Dialog.foreground',INK)
+        def recolor(w):
+            for option in ('background','foreground','activebackground','activeforeground','highlightbackground','highlightcolor','selectcolor','insertbackground','selectbackground','selectforeground','disabledforeground'):
+                try:
+                    value=str(w.cget(option))
+                    if value in mapping:w.configure(**{option:mapping[value]})
+                except tk.TclError:pass
+            if isinstance(w,tk.Text):
+                w.configure(bg=BG,fg=INK,insertbackground=INK,selectbackground=BLUE,selectforeground=ON)
+            elif isinstance(w,tk.Listbox):
+                w.configure(bg=BG,fg=INK,selectbackground=BLUE,selectforeground=ON)
+            elif isinstance(w,tk.Checkbutton):
+                w.configure(activebackground=WHITE,activeforeground=INK,selectcolor=BG)
+            for child in w.winfo_children():recolor(child)
+        recolor(self.root);self.root.configure(bg=BG)
+        # Recolour existing widgets in place: drafts, scroll position and focus survive.
+        if hasattr(self,'nav'):
+            for k,b in self.nav.items():
+                b.configure(bg=BLUE if k==self.page else BUTTON,fg=ON if k==self.page else INK,
+                            activebackground=BLUE if k==self.page else HOVER,activeforeground=ON if k==self.page else INK)
+        if hasattr(self,'theme_var'):self.theme_var.set(self.appearance_mode)
+    def choose_theme(self):
+        mode=self.theme_var.get()
+        if mode not in MODES:return
+        self.appearance_mode=mode;self.d['appearance']=mode;self.store.save();self.apply_theme()
+    def theme_timer(self):
+        self.apply_theme()
+        self.root.after(1500,self.theme_timer)
+    def layout_feed(self,e):
+        width=min(e.width,820)
+        self.canvas.coords(self.win,max(0,(e.width-width)//2),0)
+        self.canvas.itemconfigure(self.win,width=width)
+    def wheel(self,e):
+        if self.setup and self.setup.winfo_exists():return
+        if isinstance(e.widget,(tk.Text,tk.Entry,ttk.Entry,tk.Listbox)):return
+        if e.delta:self.canvas.yview_scroll(int(-e.delta/120),'units')
+    def card(self):
+        f=tk.Frame(self.content,bg=WHITE,padx=18,pady=15,highlightthickness=1,highlightbackground=LINE);f.pack(fill='x',pady=(0,12));return f
+    def title(self,title,sub=None):
+        label(self.content,title,bg=BG,size=23,bold=True).pack(fill='x',pady=(0,6))
+        if sub:label(self.content,sub,MUTED,BG,wraplength=690).pack(fill='x',pady=(0,16))
+    def show(self,page=None,keep=False):
+        pos=self.canvas.yview()[0] if keep else 0
+        if page:self.page=page
+        clear(self.content);self.photos=[]
+        for k,b in self.nav.items():b.configure(bg=BLUE if k==self.page else BUTTON,fg=ON if k==self.page else INK,activebackground=BLUE if k==self.page else HOVER,activeforeground=ON if k==self.page else INK)
+        self.connect_button.configure(text='Почта подключена' if self.transport else 'Подключить почту')
+        getattr(self,'render_'+self.page)()
+        self.content.update_idletasks();self.canvas.configure(scrollregion=self.canvas.bbox('all'));self.canvas.yview_moveto(pos)
+    def ready(self):
+        if self.busy:messagebox.showinfo('Socialmail','Подожди завершения текущей операции.',parent=self.root);return False
+        return True
+    def require(self):
+        if not self.ready():return False
+        if not self.transport:self.settings();return False
+        return True
+    def work(self,caption,task,done,failed=None):
+        if not self.ready():return
+        self.busy=True;self.status.set(caption)
+        def runner():
+            try:self.jobs.put((done,failed,True,task()))
+            except Exception as ex:self.jobs.put((done,failed,False,ex))
+        threading.Thread(target=runner,daemon=True).start()
+    def poll_jobs(self):
+        try:
+            while True:
+                done,failed,ok,result=self.jobs.get_nowait();self.busy=False
+                try:
+                    if ok:done(result)
+                    elif failed:failed(result)
+                    else:
+                        self.status.set('Не удалось выполнить операцию.')
+                        messagebox.showerror('Socialmail',self.friendly(result),parent=self.root)
+                except Exception as ex:
+                    self.status.set('Не удалось сохранить изменения.')
+                    messagebox.showerror('Socialmail',self.friendly(ex),parent=self.root)
+        except queue.Empty:pass
+        self.root.after(100,self.poll_jobs)
+    def friendly(self,ex):
+        import imaplib,smtplib,ssl,socket
+        if isinstance(ex,(imaplib.IMAP4.error,smtplib.SMTPAuthenticationError)):
+            return 'Почта не приняла вход. Проверь адрес, пароль приложения и разрешение доступа почтовых программ.'
+        if isinstance(ex,ssl.SSLError):return 'Не удалось установить защищённое соединение. Проверь сервер и настройки.'
+        if isinstance(ex,(TimeoutError,socket.gaierror,ConnectionError)):return 'Не удалось связаться с почтой. Проверь интернет и настройки.'
+        return str(ex)
+    def restore_connection(self):
+        if not self.cfg or not self.d.get('remember_mail'):return
+        try:code=ms.get_saved(self.d['email'])
+        except Exception:code=None
+        if code:self.connect(self.cfg,code,True,quiet=True)
+        else:self.status.set('Подключи почту заново: сохранённый пароль недоступен.')
+    def settings(self,migrate=False):
+        if not self.ready():return
+        if self.setup and self.setup.winfo_exists():self.setup.lift();return
+        w=tk.Toplevel(self.root);self.setup=w;w.title('Подключение почты');w.geometry('560x660');w.configure(bg=WHITE);w.transient(self.root)
+        w.columnconfigure(0,weight=1)
+        f=tk.Frame(w,bg=WHITE,padx=24,pady=20);f.pack(fill='both',expand=True)
+        label(f,'Войти в Socialmail',size=21,bold=True).pack(fill='x')
+        label(f,'Используй отдельный тестовый почтовый ящик. Новой регистрации нет.',MUTED,wraplength=500).pack(fill='x',pady=(6,14))
+        email=tk.StringVar(value='' if migrate else self.d.get('email',''));provider=tk.StringVar(value=ms.provider_for(email.get()))
+        code=tk.StringVar();save=tk.BooleanVar(value=True);manual=tk.BooleanVar(value=False)
+        def entry(text,var,secret=False):
+            label(f,text,bold=True).pack(fill='x',pady=(7,2))
+            e=ttk.Entry(f,textvariable=var,show='•' if secret else '');e.pack(fill='x');return e
+        label(f,'Твой email',bold=True).pack(fill='x',pady=(7,2))
+        email_row=tk.Frame(f,bg=WHITE);email_row.pack(fill='x')
+        e=ttk.Entry(email_row,textvariable=email);bind_paste(e)
+        if self.d['email'] and not migrate:e.configure(state='readonly')
+        else:button(email_row,'Вставить',lambda:paste_entry(e)).pack(side='right',padx=(6,0))
+        e.pack(side='left',fill='x',expand=True)
+        label(f,'Почтовый сервис',bold=True).pack(fill='x',pady=(8,2))
+        combo=ttk.Combobox(f,textvariable=provider,values=list(ms.PROVIDERS)+['Другая почта'],state='readonly');combo.pack(fill='x')
+        password_entry=entry('Пароль приложения (не обычный пароль почты)',code,True)
+        bind_paste(password_entry)
+        button(f,'Вставить пароль',lambda:paste_entry(password_entry)).pack(anchor='e',pady=(4,0))
+        hint=label(f,'',MUTED,wraplength=500);hint.pack(fill='x',pady=8)
+        link=button(f,'Где получить пароль?',lambda:webbrowser.open(ms.PROVIDERS[provider.get()][4]) if provider.get() in ms.PROVIDERS else None)
+        link.pack(anchor='w')
+        tk.Checkbutton(f,text='Запомнить в защищённом хранилище Windows',variable=save,bg=WHITE,fg=INK,activebackground=WHITE,activeforeground=INK,selectcolor=BG,font=FONT).pack(anchor='w',pady=8)
+        adv=tk.Frame(f,bg=WHITE);fields={k:tk.StringVar(value=str(self.cfg.get(k,v))) for k,v in [('imap',''),('smtp',''),('imap_port',993),('smtp_port',465),('login','')]}
+        for k,txt in [('imap','Входящий сервер (IMAP)'),('smtp','Исходящий сервер (SMTP)'),('imap_port','Порт входящей почты'),('smtp_port','Порт исходящей почты (465 или 587)'),('login','Логин, если отличается от email')]:
+            rr=tk.Frame(adv,bg=WHITE);rr.pack(fill='x',pady=2);label(rr,txt).pack(side='left');ttk.Entry(rr,textvariable=fields[k],width=23).pack(side='right')
+        def update(*_):
+            p=provider.get()
+            if p in ms.PROVIDERS:
+                hint.configure(text=ms.PROVIDERS[p][5]);link.configure(state='normal');adv.pack_forget();w.geometry('560x590')
+            else:
+                hint.configure(text='Для собственного домена выбери известный почтовый сервис, если знаешь его. Иначе нужны параметры из инструкции провайдера.')
+                link.configure(state='disabled');adv.pack(fill='x',before=submit,pady=4);w.geometry('590x760')
+        def choose(*_):
+            p=ms.provider_for(email.get())
+            if p!='Другая почта':provider.set(p)
+            else:provider.set('Другая почта')
+            update()
+        def go():
+            if not self.ready():return
+            try:
+                a=address(email.get());p=provider.get()
+                if migrate:ident.prepare(self.d,a)
+                elif self.d['email'] and a!=self.d['email']:raise ValueError('Этот профиль уже привязан к другому адресу.')
+                cfg=ms.preset(a,p) if p in ms.PROVIDERS else ms.custom(a,**{k:v.get() for k,v in fields.items()})
+                secret=code.get().strip()
+                if p=='Gmail':secret=secret.replace(' ','')
+                if not secret:raise ValueError('Введи пароль приложения.')
+                # Changing provider is explicit; never send credentials to guessed hosts.
+                self.connect(cfg,secret,save.get(),dialog=w,migrate=migrate)
+            except Exception as ex:messagebox.showerror('Подключение',str(ex),parent=w)
+        submit=button(f,'Подключить',go,True);submit.pack(fill='x',pady=(12,0))
+        email.trace_add('write',choose);combo.bind('<<ComboboxSelected>>',update)
+        if not migrate and self.cfg.get('provider') in ms.PROVIDERS:provider.set(self.cfg['provider'])
+        update();e.focus_set()
+    def connect(self,cfg,code,save,dialog=None,quiet=False,migrate=False):
+        mail=Mail(cfg,code)
+        move=ident.prepare(self.d,cfg['email']) if migrate else None
+        first=not self.d.get('email')
+        def done(_):
+            old=self.d.get('email')
+            if move:
+                ident.local_move(self.d,move)
+                try:ms.forget(old)
+                except Exception:pass
+            self.cfg=cfg;self.d['email']=cfg['email'];self.d['config']=cfg;self.transport=mail
+            remembered=False
+            try:
+                if save:ms.remember(cfg['email'],code);remembered=True
+                else:ms.forget(cfg['email'])
+            except Exception:pass
+            self.d['remember_mail']=remembered;self.store.save()
+            if dialog and dialog.winfo_exists():dialog.destroy()
+            self.status.set('Почта подключена.' if not save or remembered else 'Почта подключена. Пароль не удалось сохранить.')
+            self.show(keep=True)
+            if move:
+                self.show('settings');self.notify_move()
+            else:
+                if first and messagebox.askyesno('Резервная копия Socialmail','Сохранить зашифрованную копию профиля? Это позволит вернуть профиль при потере компьютера.',parent=self.root):self.export_identity()
+                self.sync()
+        def fail(ex):
+            self.status.set('Не удалось подключить почту.')
+            if not quiet:messagebox.showerror('Подключение',self.friendly(ex),parent=dialog or self.root)
+        self.work('Проверяю вход в почту (без отправки писем)…',mail.test_connection,done,fail)
+    def disconnect(self):
+        if not self.ready():return
+        try:ms.forget(self.d['email'])
+        except Exception:pass
+        self.d['remember_mail']=False;self.d['auto_share']=False;self.store.save();self.transport=None;self.status.set('Почта отключена. Лента сохранена.');self.show()
+    def timer(self):
+        if self.transport and not self.busy:self.sync()
+        self.root.after(45000,self.timer)
+    def sync(self,manual=False):
+        if not self.transport:
+            if manual:self.settings()
+            return
+        if self.busy:return
+        mail=self.transport
+        def done(rows):
+            n=bad=0
+            for row in rows:
+                try:
+                    e=parse(row.raw)
+                    if e and self.store.receive(e):n+=1
+                except Exception:bad+=1
+            report=f'Лента обновлена. Новых событий: {n}.'+(f' Отклонено: {bad}.' if bad else '')
+            if n:self.show(keep=True)
+            def finish(extra=''):
+                self.status.set(report+(' '+extra if extra else ''))
+                if self.d.get('auto_share'):self.share_next()
+            if self.d.get('sort_socialmail',False):
+                # Persist accepted events before changing the mailbox.
+                self.store.save()
+                selected=imap_folders.candidates(self.store,rows)
+                def sorted_ok(result):
+                    count,note=result
+                    finish((f'В Socialmail перемещено: {count}. ' if count else '')+note)
+                def sorted_fail(ex):
+                    finish('Сортировка не подтверждена сервером. Проверь папку Socialmail; лента сохранена.')
+                self.work('Сортирую письма Socialmail…',lambda:mail.sort_socialmail(selected),sorted_ok,sorted_fail)
+            else:finish()
+        def fail(ex):
+            self.status.set('Не удалось обновить ленту: '+self.friendly(ex))
+            if manual:messagebox.showerror('Обновление',self.friendly(ex),parent=self.root)
+        self.work('Обновляю ленту…',mail.fetch_socialmail,done,fail)
+    def deliver(self,e,rs,done,caption='Отправляю…',fail=None):
+        rs=list(dict.fromkeys(rs))
+        if not rs:done([]);return
+        if not self.require():return
+        if len(rs)>20:messagebox.showwarning('Socialmail','В тестовой версии максимум 20 адресатов за одну операцию.',parent=self.root);return
+        mail=self.transport;known=dict(self.d['events'])
+        def finished(result):
+            ok,errors=result
+            self.status.set(f'Почта приняла: {len(ok)}. Ошибок: {len(errors)}.')
+            done(ok)
+            if errors:
+                if fail:fail()
+                messagebox.showwarning('Не всё доставлено','Почтовый сервер не принял часть сообщений. Повтор автоматически не выполняется.',parent=self.root)
+        def failed(ex):
+            if fail:fail()
+            self.status.set('Отправка не подтверждена.');messagebox.showerror('Отправка',self.friendly(ex),parent=self.root)
+        self.work(caption,lambda:mail.send(e,rs,known),finished,failed)
+    def group_tabs(self):
+        names=['']+list(fg.groups(self.d))
+        if self.active_group not in names:self.active_group=''
+        bar=tk.Frame(self.content,bg=BG);bar.pack(fill='x',pady=(0,12))
+        book=ttk.Notebook(bar,height=1);book.pack(side='left',fill='x',expand=True)
+        for name in names:
+            book.add(ttk.Frame(book),text=name or 'Все')
+        book.select(names.index(self.active_group))
+        def changed(_):
+            if not book.winfo_exists():return
+            name=names[book.index('current')]
+            if name!=self.active_group:
+                self.active_group=name
+                self.show()
+        book.bind('<<NotebookTabChanged>>',changed)
+        button(bar,'＋ Группа',self.create_group).pack(side='right',padx=(8,0))
+        def right_click(e):
+            try:
+                index=book.index('@%d,%d'%(e.x,e.y))
+            except tk.TclError:return
+            name=names[index]
+            if name:self.group_menu(book,name,e.x_root,e.y_root)
+        book.bind('<Button-3>',right_click)
+        if self.active_group:
+            menu_button=button(bar,'⋯',lambda:self.group_menu(menu_button,self.active_group,menu_button.winfo_rootx(),menu_button.winfo_rooty()+menu_button.winfo_height()))
+            menu_button.pack(side='right',padx=(4,0))
+        if len(names)>5 or sum(len(n) for n in names)>40:
+            choice=ttk.Combobox(self.content,values=['Все']+names[1:],state='readonly',width=24)
+            choice.current(names.index(self.active_group));choice.pack(anchor='w',pady=(0,12))
+            def choose(_):
+                name=names[choice.current()]
+                if name!=self.active_group:self.active_group=name;self.show()
+            choice.bind('<<ComboboxSelected>>',choose)
+        self.group_notebook=book
+    def group_menu(self,anchor,name,x,y):
+        if not name or name not in fg.groups(self.d):return
+        menu=tk.Menu(anchor,tearoff=False,bg=WHITE,fg=INK,activebackground=BLUE,activeforeground=ON,font=FONT)
+        menu.add_command(label='Состав группы',command=lambda:self.edit_group(name))
+        menu.add_command(label='Переименовать',command=lambda:self.rename_group(name))
+        menu.add_separator()
+        menu.add_command(label='Удалить группу',command=lambda:self.delete_group(name))
+        try:menu.tk_popup(x,y)
+        finally:menu.grab_release()
+    def create_group(self):
+        if not self.ready():return
+        raw=simpledialog.askstring('Новая группа','Название группы друзей',parent=self.root)
+        if raw is None:return
+        try:
+            self.active_group=fg.add(self.d,raw);self.store.save();self.show()
+            self.edit_group(self.active_group)
+        except ValueError as ex:messagebox.showerror('Группа',str(ex),parent=self.root)
+    def rename_group(self,name):
+        if not self.ready():return
+        raw=simpledialog.askstring('Переименовать группу','Новое название',initialvalue=name,parent=self.root)
+        if raw is None:return
+        try:
+            new=fg.rename(self.d,name,raw)
+            if self.active_group==name:self.active_group=new
+            self.store.save();self.show()
+        except ValueError as ex:messagebox.showerror('Группа',str(ex),parent=self.root)
+    def delete_group(self,name):
+        if not self.ready():return
+        if not messagebox.askyesno('Удалить группу','Удалить вкладку «'+name+'»? Подписки и публикации сохранятся.',parent=self.root):return
+        fg.remove(self.d,name)
+        if self.active_group==name:self.active_group=''
+        self.store.save();self.show()
+    def group_selector(self,title,caption,options,selected,save):
+        w=tk.Toplevel(self.root);w.title(title);w.geometry('520x460');w.minsize(440,330);w.configure(bg=WHITE);w.transient(self.root)
+        w.grab_set()
+        f=tk.Frame(w,bg=WHITE,padx=18,pady=14);f.pack(fill='both',expand=True)
+        label(f,title,size=18,bold=True).pack(fill='x')
+        label(f,caption,MUTED,wraplength=460).pack(fill='x',pady=(5,12))
+        body=tk.Frame(f,bg=WHITE);body.pack(fill='both',expand=True)
+        scroll=ttk.Scrollbar(body,orient='vertical');scroll.pack(side='right',fill='y')
+        box=tk.Listbox(body,selectmode='multiple',exportselection=False,font=FONT,bg=BG,fg=INK,selectbackground=BLUE,selectforeground=ON,
+                       highlightthickness=1,highlightbackground=LINE,bd=0,yscrollcommand=scroll.set)
+        box.pack(side='left',fill='both',expand=True);scroll.configure(command=box.yview)
+        for i,opt in enumerate(options):
+            box.insert('end',opt)
+            if opt in selected:box.selection_set(i)
+        if not options:label(f,'Пока некого добавить.',MUTED).pack(fill='x',pady=6)
+        controls=tk.Frame(f,bg=WHITE);controls.pack(fill='x',pady=(12,0))
+        def done():
+            if not self.ready():return
+            try:
+                save([options[i] for i in box.curselection()]);self.store.save();w.destroy();self.show()
+            except ValueError as ex:messagebox.showerror('Группа',str(ex),parent=w)
+        button(controls,'Сохранить',done,True).pack(side='right')
+        button(controls,'Отмена',w.destroy).pack(side='right',padx=8)
+    def edit_group(self,name):
+        if not self.ready():return
+        self.group_selector('Группа: '+name,'Отметь людей для этой вкладки и аудитории публикаций. Это не меняет подписки и само по себе не отправляет письма.',
+                            sorted(fg.contacts(self.d)),fg.members(self.d,name),lambda addresses:fg.set_members(self.d,name,addresses))
+    def edit_contact_groups(self,email):
+        if not self.ready():return
+        names=list(fg.groups(self.d))
+        if not names:
+            raw=simpledialog.askstring('Новая группа','Название группы друзей',parent=self.root)
+            if raw is None:return
+            try:
+                name=fg.add(self.d,raw);fg.set_members(self.d,name,[email]);self.store.save();self.show()
+            except ValueError as ex:messagebox.showerror('Группа',str(ex),parent=self.root)
+            return
+        self.group_selector('Группы друзей',email+' — можно выбрать несколько групп.',names,
+                            {name for name in names if email in fg.members(self.d,name)},lambda selected:fg.set_contact(self.d,email,selected))
+    def group_actions(self):
+        if not self.active_group:return
+        name=self.active_group
+        c=self.card();label(c,name,size=15,bold=True).pack(side='left')
+        button(c,'Удалить',lambda:self.delete_group(name)).pack(side='right')
+        button(c,'Переименовать',lambda:self.rename_group(name)).pack(side='right',padx=6)
+        button(c,'Состав группы',lambda:self.edit_group(name),True).pack(side='right')
+    def render_feed(self):
+        self.title('Лента')
+        self.group_tabs()
+        c=self.card()
+        rr=tk.Frame(c,bg=WHITE);rr.pack(fill='x')
+        self.avatar(rr,self.d.get('email') or 'Я',42).pack(side='left',padx=(0,12))
+        button(rr,'Что у тебя нового?',self.compose).pack(side='left',fill='x',expand=True)
+        if not self.transport:
+            label(c,'Подключи почту, чтобы подписываться и публиковать.',MUTED,wraplength=650).pack(fill='x',pady=8);button(c,'Подключить почту',self.settings,True).pack(anchor='w')
+        else:
+            rr=tk.Frame(c,bg=WHITE);rr.pack(fill='x',pady=(12,0))
+            button(rr,'▧  Фото',lambda:self.compose('image')).pack(side='left')
+            button(rr,'H  Статья',self.compose).pack(side='left',padx=8)
+            button(rr,'Написать',self.compose,True).pack(side='right')
+        events=[e for e in fg.visible_posts(self.d,self.active_group) if not life.deleted(self.d,e)]
+        events.sort(key=lambda e:(datetime.fromisoformat(e['time']).timestamp(),e['id']),reverse=True)
+        if not events:
+            c=self.card();label(c,'Здесь пока тихо',size=16,bold=True).pack(fill='x')
+            if self.active_group:
+                label(c,'В этой группе пока нет публикаций. Добавь нужных друзей.',MUTED,wraplength=620).pack(fill='x',pady=8)
+                button(c,'Настроить состав группы',lambda:self.edit_group(self.active_group)).pack(anchor='w')
+            else:
+                label(c,'Добавь друга по его почтовому адресу. Лента будет состоять только из выбранных тобой людей.',MUTED,wraplength=620).pack(fill='x',pady=8);button(c,'Найти друга по email',lambda:self.show('friends')).pack(anchor='w')
+        for p in events:self.post_card(p)
+    def delete_post(self,p):
+        if not self.ready() or not ident.own(self.d,p) or life.deleted(self.d,p):return
+        rs=list(self.d.get('audiences',{}).get(p['id'],[]))
+        if len(rs)>20:
+            messagebox.showwarning('Удаление','Пока поддерживается удаление для не более 20 исходных получателей.',parent=self.root);return
+        if rs and not self.require():return
+        if not messagebox.askyesno('Удалить публикацию','Скрыть публикацию и попросить получателей удалить её из ленты? Копии писем и сохранённые файлы могут остаться.',parent=self.root):return
+        e=self.store.make('delete_post',{'post':p['id']})
+        def done(ok):
+            if rs and not ok:return
+            self.store.record(e);self.show(keep=True)
+        self.deliver(e,rs,done,'Передаю запрос удаления…')
+    def delete_comment(self,p,q):
+        if not self.ready() or not ident.own(self.d,q) or life.deleted(self.d,q):return
+        own=ident.own(self.d,p)
+        if not own and not self.require():return
+        if not messagebox.askyesno('Удалить комментарий','Скрыть комментарий? Другие клиенты получат запрос удаления через автора публикации.',parent=self.root):return
+        e=self.store.make('delete_comment',{'post':p['id'],'comment':q['id']},ident.current(self.d,p['author']))
+        def done(ok):
+            if own or ok:self.store.record(e);self.show(keep=True)
+        self.deliver(e,[] if own else [ident.current(self.d,p['author'])],done,'Передаю запрос удаления…')
+    def request_history(self,a):
+        if not self.require() or self.d['following'].get(a)!='active':return
+        if not messagebox.askyesno('История','Попросить '+a+' поделиться старыми публикациями? Автор сам выберет, что отправить.',parent=self.root):return
+        e=self.store.make('history_request',{},a)
+        self.deliver(e,[a],lambda ok:self.store.record(e) if ok else None,'Запрашиваю историю…')
+    def share_history(self,request):
+        if not self.require():return
+        reader=ident.current(self.d,request['author'])
+        posts=life.archive(self.d,reader)
+        if not posts:
+            messagebox.showinfo('История','Нет новых для этого читателя публикаций в локальном архиве.',parent=self.root);return
+        w=tk.Toplevel(self.root);w.title('Поделиться историей');w.geometry('660x540');w.configure(bg=WHITE);w.transient(self.root);w.grab_set()
+        f=tk.Frame(w,bg=WHITE,padx=18,pady=14);f.pack(fill='both',expand=True)
+        label(f,'Поделиться историей',size=18,bold=True).pack(fill='x')
+        label(f,'Читатель: '+reader+'\nВыбери до 10 публикаций, которые разрешаешь ему прочитать. Старые комментарии и реакции не отправляются.',MUTED,wraplength=590).pack(fill='x',pady=8)
+        box=tk.Listbox(f,selectmode='multiple',exportselection=False,font=FONT,bg=BG,fg=INK,selectbackground=BLUE,selectforeground=ON)
+        box.pack(fill='both',expand=True)
+        for p in posts:box.insert('end',when(p)+'  '+p['payload']['text'].replace('\n',' ')[:100])
+        preview=tk.Text(f,height=5,wrap='word',bg=BG,fg=INK);preview.pack(fill='x',pady=6)
+        def inspect(_):
+            sel=box.curselection();preview.delete('1.0','end')
+            if sel:
+                p=posts[sel[-1]];preview.insert('end',p['payload']['text']+'\n'+'\n'.join(p['payload']['media']))
+        box.bind('<<ListboxSelect>>',inspect)
+        def send():
+            if not self.ready():return
+            chosen=[posts[i] for i in box.curselection()]
+            if not 1<=len(chosen)<=10:
+                messagebox.showwarning('История','Выбери от 1 до 10 публикаций.',parent=w);return
+            allowed={p['id'] for p in life.archive(self.d,reader)}
+            if any(p['id'] not in allowed for p in chosen):
+                messagebox.showwarning('История','Архив или подписка изменились. Открой окно заново.',parent=w);return
+            mail=self.transport
+            def done(result):
+                ok,errors=result
+                for pid in ok:
+                    audience=self.d.setdefault('audiences',{}).setdefault(pid,[])
+                    if reader not in audience:audience.append(reader)
+                    self.d.setdefault('history_grants',{}).setdefault(pid,{})[reader]=datetime.now(timezone.utc).isoformat()
+                    # Do not disclose discussion events already stored before granting archive access.
+                    self.d['sent'].extend(x['id']+'|'+reader for x in self.d['events'].values() if x['kind'] in {'comment','react','delete_comment'} and x['payload']['post']==pid)
+                if ok and not errors:self.d['seen'].append(request['id'])
+                self.store.save()
+                if w.winfo_exists():w.destroy()
+                self.status.set(f'История: принято почтой {len(ok)}, ошибок {len(errors)}.');self.show('friends')
+                if errors:messagebox.showwarning('История','Часть публикаций не отправлена. Запрос сохранён.',parent=self.root)
+            self.work('Отправляю выбранную историю…',lambda:mail.send_archive(chosen,reader),done)
+        button(f,'Отправить выбранное',send,True).pack(anchor='e',pady=6)
+    def dismiss_history(self,e):
+        if not self.ready():return
+        self.d['seen'].append(e['id']);self.store.save();self.show('friends')
+    def avatar(self,parent,email,size=44):
+        initial=(email.split('@')[0][:2] or 'Я').upper()
+        a=tk.Canvas(parent,width=size,height=size,bg=WHITE,highlightthickness=0)
+        a.create_oval(1,1,size-1,size-1,fill=BLUE,outline='')
+        a.create_text(size/2,size/2,text=initial,fill=ON,font=('Segoe UI',12,'bold'))
+        return a
+    def post_card(self,p):
+        c=self.card();own=ident.own(self.d,p)
+        top=tk.Frame(c,bg=WHITE);top.pack(fill='x')
+        self.avatar(top,p['author']).pack(side='left',padx=(0,12))
+        meta=tk.Frame(top,bg=WHITE);meta.pack(side='left',fill='x',expand=True)
+        label(meta,('Я · ' if own else '')+p['author'],bold=True).pack(fill='x')
+        label(meta,when(p),MUTED,size=10).pack(fill='x',pady=(2,0))
+        if own:
+            button(top,'Удалить',lambda:self.delete_post(p)).pack(side='right')
+            scope=self.d.get('post_scopes',{}).get(p['id'],{})
+            caption={'all':'Все подписчики','private':'Только я','group':'Группа: '+str(scope.get('group') or '')}.get(scope.get('mode'),'')
+            if caption:label(top,caption,MUTED,size=10).pack(side='right',padx=8)
+        content=tk.Frame(c,bg=WHITE);content.pack(fill='x',pady=(12,2))
+        if 'blocks' in p['payload']:self.render_blocks(content,p['payload']['blocks'])
+        else:label(content,p['payload']['text'],wraplength=680,size=12).pack(fill='x',pady=(0,6))
+        for url in p['payload']['media']:
+            row=tk.Frame(c,bg=WHITE);row.pack(fill='x',pady=3)
+            label(row,url,MUTED,wraplength=420).pack(side='left',fill='x',expand=True)
+            button(row,'Открыть',lambda u=url:webbrowser.open(u)).pack(side='right')
+            button(row,'Показать фото',lambda u=url,container=c:self.preview(u,container)).pack(side='right',padx=4)
+        ev=[e for e in self.d['events'].values() if e['kind'] in {'comment','react'} and e['payload']['post']==p['id'] and not life.deleted(self.d,e)]
+        ev.sort(key=lambda e:(datetime.fromisoformat(e['time']).timestamp(),e['id']))
+        reacts={ident.current(self.d,e['author']):e['payload']['reaction'] for e in ev if e['kind']=='react'}; comments=[e for e in ev if e['kind']=='comment']
+        row=tk.Frame(c,bg=WHITE);row.pack(fill='x',pady=(10,5))
+        liked=reacts.get(self.d['email'])=='like'
+        button(row,('♥' if liked else '♡')+'  '+str(sum(v=='like' for v in reacts.values())),lambda:self.react(p,liked)).pack(side='left')
+        button(row,'Комментарий · '+str(len(comments)),lambda:self.comment(p)).pack(side='left',padx=6)
+        if own and self.pending(p):button(row,'Поделиться ответами',lambda:self.share_next(p)).pack(side='right')
+        for e in comments:
+            r=tk.Frame(c,bg=COMMENT,padx=10,pady=7);r.pack(fill='x',pady=3)
+            label(r,e['author']+'  ·  '+when(e),MUTED,COMMENT,size=10,bold=True).pack(fill='x')
+            label(r,e['payload']['text'],bg=COMMENT,wraplength=610).pack(fill='x')
+            actions=tk.Frame(r,bg=COMMENT);actions.pack(fill='x')
+            button(actions,'Ответить',lambda q=e:self.comment(p,q['id'])).pack(side='right')
+            if ident.own(self.d,e):button(actions,'Удалить',lambda q=e:self.delete_comment(p,q)).pack(side='right',padx=5)
+    def render_blocks(self,parent,blocks):
+        from PIL import Image,ImageTk
+        for b in blocks:
+            k=b['type']
+            if k=='image':
+                try:
+                    with Image.open(io.BytesIO(rich.image_bytes(b))) as im:
+                        im.thumbnail((680,650));photo=ImageTk.PhotoImage(im.copy(),master=parent)
+                    self.photos.append(photo);tk.Label(parent,image=photo,bg=WHITE,bd=0).pack(anchor='center',pady=(5,8))
+                except Exception:label(parent,'Не удалось показать изображение.',MUTED).pack(fill='x')
+                if b['caption']:label(parent,b['caption'],MUTED,size=10,wraplength=680).pack(fill='x',pady=(0,10))
+            elif k in ('link','image_url'):
+                row=tk.Frame(parent,bg=WHITE);row.pack(fill='x',pady=6)
+                button(row,b['caption'] or b['url'],lambda u=b['url']:webbrowser.open(u)).pack(anchor='w')
+                if k=='image_url':button(row,'Показать фото',lambda u=b['url'],r=row:self.preview(u,r)).pack(anchor='w',pady=4)
+            else:
+                text=b['text']
+                if k=='list':text='\n'.join('•  '+line for line in text.splitlines() if line.strip())
+                if k=='quote':
+                    row=tk.Frame(parent,bg=COMMENT,padx=12,pady=10);row.pack(fill='x',pady=6)
+                    label(row,text,bg=COMMENT,wraplength=650,size=12).pack(fill='x')
+                else:label(parent,text,wraplength=680,size=18 if k=='heading' else 12,bold=k=='heading').pack(fill='x',pady=(4,8))
+    def preview(self,url,parent):
+        if not messagebox.askyesno('Внешнее фото','Загрузка изображения с внешнего сайта может сообщить ему твой IP-адрес. Загрузить?',parent=self.root):return
+        def task():
+            from PIL import Image
+            req=urllib.request.Request(url,headers={'User-Agent':'Socialmail/0.3'})
+            with urllib.request.urlopen(req,timeout=12) as res:
+                if urllib.parse.urlparse(res.geturl()).scheme!='https':raise ValueError('Разрешены только HTTPS-ссылки.')
+                if not res.headers.get('Content-Type','').startswith('image/'):raise ValueError('По ссылке нет изображения. Открой её в браузере.')
+                data=res.read(8*1024*1024+1)
+            if len(data)>8*1024*1024:raise ValueError('Фото больше 8 МБ. Открой его в браузере.')
+            im=Image.open(io.BytesIO(data))
+            if im.width*im.height>20000000:raise ValueError('Слишком большое изображение.')
+            im.thumbnail((640,480));return im.convert('RGB')
+        def done(im):
+            from PIL import ImageTk
+            if parent.winfo_exists():
+                photo=ImageTk.PhotoImage(im);self.photos.append(photo);tk.Label(parent,image=photo,bg=WHITE).pack(fill='x',pady=5)
+            self.status.set('Фото загружено.')
+        self.work('Загружаю фото…',task,done)
+    def compose(self,initial=None):
+        if not self.require():return
+        w=tk.Toplevel(self.root);w.title('Новая публикация · Socialmail');w.geometry('920x720');w.minsize(790,520);w.configure(bg=WHITE);w.transient(self.root);w.grab_set()
+        f=tk.Frame(w,bg=WHITE,padx=18,pady=15);f.pack(fill='both',expand=True)
+        label(f,'Новая публикация',size=20,bold=True).pack(fill='x')
+        label(f,'Добавляй блоки после выбранного, меняй порядок стрелками.',MUTED,size=10).pack(fill='x',pady=(3,4))
+        editor=Editor(self,w,f,PALETTES[self.current_theme])
+        label(f,'Кто увидит публикацию?',bold=True).pack(fill='x',pady=(8,4))
+        choices=[('all',None),('private',None)]+[('group',n) for n in fg.groups(self.d)]
+        names=['Все подписчики','Только я']+['Группа: '+n for _,n in choices[2:]]
+        audience=ttk.Combobox(f,values=names,state='readonly');audience.pack(fill='x')
+        default=('group',self.active_group) if self.active_group else ('all',None)
+        audience.current(choices.index(default) if default in choices else 0)
+        info=label(f,'',MUTED,wraplength=590);info.pack(fill='x',pady=5)
+        shown=[]
+        def update_audience(_=None):
+            mode,name=choices[audience.current()]
+            rs=fg.recipients(self.d,mode,name)
+            shown[:]=rs
+            text=f'Получателей: {len(rs)}'
+            if mode=='private':text='Запись останется только на этом устройстве.'
+            elif not rs:text+=' · нет подтверждённых читателей; отправка недоступна.'
+            else:text+=' · '+', '.join(rs)
+            if mode=='group':text+='\nНазвание группы и список получателей не передаются.'
+            info.configure(text=text)
+        audience.bind('<<ComboboxSelected>>',update_audience);update_audience()
+        def send():
+            if not self.require():return
+            try:
+                mode,name=choices[audience.current()];rs=fg.recipients(self.d,mode,name)
+                if rs!=shown:
+                    update_audience();messagebox.showinfo('Аудитория','Состав получателей изменился. Проверь список и нажми ещё раз.',parent=w);return
+                if mode!='private' and not rs:raise ValueError('Нет подтверждённых читателей. Выбери другую группу или «Только я».')
+                e=self.store.make('post',rich.payload(editor.blocks()))
+                def done(ok):
+                    if rs and not ok:return
+                    self.d.setdefault('audiences',{})[e['id']]=ok
+                    self.d.setdefault('post_scopes',{})[e['id']]={'mode':mode,'group':name}
+                    self.store.record(e)
+                    if w.winfo_exists():w.destroy()
+                    self.show('feed')
+                self.deliver(e,rs,done,'Публикую…')
+            except Exception as ex:messagebox.showerror('Публикация',str(ex),parent=w)
+        button(f,'Опубликовать',send,True).pack(anchor='e',pady=8)
+        if initial:w.after(120,lambda:editor.add_kind(initial))
+    def comment(self,p,parent=None):
+        if not self.require():return
+        t=simpledialog.askstring('Комментарий','Что хочешь сказать?',parent=self.root)
+        if not t or not t.strip():return
+        e=self.store.make('comment',{'text':t.strip(),'post':p['id'],'parent':parent},ident.current(self.d,p['author']))
+        def done(ok):
+            if ok or ident.own(self.d,p):self.store.record(e);self.show(keep=True)
+        self.deliver(e,[] if ident.own(self.d,p) else [ident.current(self.d,p['author'])],done)
+    def react(self,p,liked):
+        if not self.require():return
+        e=self.store.make('react',{'post':p['id'],'reaction':'unlike' if liked else 'like'},ident.current(self.d,p['author']))
+        def done(ok):
+            if ok or ident.own(self.d,p):self.store.record(e);self.show(keep=True)
+        self.deliver(e,[] if ident.own(self.d,p) else [ident.current(self.d,p['author'])],done)
+    def pending(self,p=None):
+        result=[]
+        for e in self.d['events'].values():
+            if e['kind'] not in {'comment','react','delete_comment'}:continue
+            if life.deleted(self.d,e):continue
+            post=self.d['events'].get(e['payload']['post'])
+            if not post or not ident.own(self.d,post) or life.deleted(self.d,post) or (p and post['id']!=p['id']):continue
+            if ident.current(self.d,e['target'])!=self.d['email']:continue
+            rs=[a for a in self.d.get('audiences',{}).get(post['id'],[]) if a in self.d['followers'] and a!=ident.current(self.d,e['author']) and e['id']+'|'+a not in self.d['sent']]
+            rs=[a for a in rs if life.may_relay(self.d,e,a)]
+            if rs:result.append((e,rs))
+        return result
+    def share_next(self,p=None):
+        if self.busy or not self.transport:return
+        pending=self.pending(p)
+        if not pending:return
+        e,rs=pending[0];wrapper=self.store.make('relay',{'event':e})
+        def done(ok):
+            self.d['sent'].extend(e['id']+'|'+a for a in ok);self.store.save();self.show(keep=True)
+        def fail():
+            self.d['auto_share']=False;self.store.save();self.show(keep=True)
+        self.deliver(wrapper,rs,done,'Передаю комментарий читателям…',fail)
+    def render_friends(self):
+        self.title('Друзья','Подписки и личные группы. Никто кроме тебя не видит твои списки.')
+        self.group_tabs()
+        c=self.card();button(c,'＋ Подписаться на человека',self.follow,True).pack(anchor='w')
+        req=self.store.requests();c=self.card();label(c,'Запросы на подписку · '+str(len(req)),size=15,bold=True).pack(fill='x')
+        if not req:label(c,'Новых запросов нет.',MUTED).pack(fill='x',pady=5)
+        for e in req:
+            row=tk.Frame(c,bg=WHITE);row.pack(fill='x',pady=4);label(row,e['author']).pack(side='left')
+            button(row,'Принять',lambda q=e:self.approve(q),True).pack(side='right');button(row,'Отклонить',lambda q=e:self.dismiss(q)).pack(side='right',padx=5)
+        requests=life.history_requests(self.d)
+        if requests:
+            c=self.card();label(c,'Запросы истории · '+str(len(requests)),size=15,bold=True).pack(fill='x')
+            for e in requests:
+                row=tk.Frame(c,bg=WHITE);row.pack(fill='x',pady=4);label(row,e['author']).pack(side='left')
+                button(row,'Выбрать публикации',lambda q=e:self.share_history(q),True).pack(side='right')
+                button(row,'Отклонить',lambda q=e:self.dismiss_history(q)).pack(side='right',padx=5)
+        c=self.card();label(c,'Кого я читаю',size=15,bold=True).pack(fill='x')
+        people=fg.members(self.d,self.active_group)
+        if not people:label(c,'В этом списке пока никого.',MUTED).pack(fill='x',pady=5)
+        for a,s in self.d['following'].items():
+            if a not in people:continue
+            row=tk.Frame(c,bg=WHITE);row.pack(fill='x',pady=4)
+            left=tk.Frame(row,bg=WHITE);left.pack(side='left',fill='x',expand=True)
+            label(left,a+(' · ждём подтверждения' if s=='pending' else ''),wraplength=350).pack(fill='x')
+            names=[n for n in fg.groups(self.d) if a in fg.members(self.d,n)]
+            if names:label(left,' · '.join(names),MUTED,size=10,wraplength=350).pack(fill='x')
+            button(row,'Отписаться',lambda addr=a:self.unfollow(addr)).pack(side='right')
+            button(row,'В группы',lambda addr=a:self.edit_contact_groups(addr)).pack(side='right',padx=5)
+            if s=='active':button(row,'История',lambda addr=a:self.request_history(addr)).pack(side='right')
+        c=self.card();label(c,'Мои читатели',size=15,bold=True).pack(fill='x')
+        readers=[a for a in self.d['followers'] if a in people]
+        if not readers:label(c,'Пока никого.',MUTED).pack(fill='x',pady=5)
+        for a in readers:
+            row=tk.Frame(c,bg=WHITE);row.pack(fill='x',pady=4);label(row,a).pack(side='left');button(row,'Убрать',lambda addr=a:self.remove_follower(addr)).pack(side='right')
+            button(row,'В группы',lambda addr=a:self.edit_contact_groups(addr)).pack(side='right',padx=5)
+    def follow(self):
+        if not self.require():return
+        a=simpledialog.askstring('Подписка','Почтовый адрес человека',parent=self.root)
+        if not a:return
+        try:
+            a=address(a)
+            if ident.current(self.d,a)!=a or a==self.d['email'] or a in self.d['following']:raise ValueError('Этот адрес уже связан с твоим профилем.')
+            e=self.store.make('follow',{},a)
+            def done(ok):
+                if ok:self.d['following'][a]='pending';self.store.record(e);self.show('friends')
+            self.deliver(e,[a],done)
+        except Exception as ex:messagebox.showerror('Подписка',str(ex),parent=self.root)
+    def approve(self,e):
+        if not self.require():return
+        try:self.store.check(e)
+        except Exception as ex:messagebox.showerror('Подписка',str(ex),parent=self.root);return
+        a=e['author'];reply=self.store.make('accept',{},a)
+        def done(ok):
+            if ok:self.store.pin(e);self.d['followers'][a]='active';self.d['seen'].append(e['id']);self.store.save();self.show('friends')
+        self.deliver(reply,[a],done)
+    def dismiss(self,e):
+        if not self.ready():return
+        self.d['seen'].append(e['id']);self.store.save();self.show('friends')
+    def unfollow(self,a):
+        if not self.require():return
+        if not messagebox.askyesno('Отписка','Перестать читать '+a+'?',parent=self.root):return
+        self.d['following'].pop(a,None)
+        if a not in self.d['followers']:fg.forget_contact(self.d,a)
+        self.store.save();self.show('friends')
+        e=self.store.make('unfollow',{},a);self.deliver(e,[a],lambda _:None)
+    def remove_follower(self,a):
+        if not self.ready():return
+        if messagebox.askyesno('Читатель','Прекратить отправлять публикации этому человеку?',parent=self.root):
+            self.d['followers'].pop(a,None)
+            if a not in self.d['following']:fg.forget_contact(self.d,a)
+            self.d['seen'].extend(e['id'] for e in self.d['events'].values() if e['kind']=='follow' and e['author']==a)
+            self.store.save();self.show('friends')
+    def render_profile(self):
+        self.title('Мой профиль','Твой почтовый адрес — твой адрес в социальной сети.')
+        c=self.card();label(c,self.d['email'] or 'Почта ещё не подключена',size=18,bold=True).pack(fill='x')
+        label(c,f"Читаю: {len(self.d['following'])}   ·   Читателей: {len(self.d['followers'])}",MUTED).pack(fill='x',pady=8)
+        if self.d['email']:button(c,'Скопировать мой адрес',lambda:(self.root.clipboard_clear(),self.root.clipboard_append(self.d['email']))).pack(anchor='w')
+        for p in sorted((e for e in self.d['events'].values() if e['kind']=='post' and ident.own(self.d,e) and not life.deleted(self.d,e)),key=lambda e:e['time'],reverse=True):self.post_card(p)
+    def export_identity(self,archive=False):
+        if not self.ready():return False
+        if not self.d.get('email'):
+            messagebox.showinfo('Резервная копия','Сначала подключи почту.',parent=self.root);return False
+        path=filedialog.asksaveasfilename(parent=self.root,title='Сохранить резервную копию',initialfile='Socialmail.archive' if archive else 'Socialmail.identity',
+                                          defaultextension='.archive' if archive else '.identity',filetypes=[('Socialmail','*.archive' if archive else '*.identity'),('Все файлы','*.*')])
+        if not path:return False
+        if Path(path).resolve()==self.store.path.resolve():
+            messagebox.showerror('Резервная копия','Выбери отдельный файл, не state.json.',parent=self.root);return False
+        code=simpledialog.askstring('Пароль резервной копии','Придумай отдельный пароль. Длинный пароль надёжнее. Без него восстановить профиль нельзя.',show='*',parent=self.root)
+        if code is None:return False
+        again=simpledialog.askstring('Пароль резервной копии','Повтори пароль',show='*',parent=self.root)
+        if code!=again:
+            messagebox.showerror('Резервная копия','Пароли не совпадают.',parent=self.root);return False
+        try:
+            backup.export_file(self.d,path,code,archive)
+            messagebox.showinfo('Резервная копия','Зашифрованная копия сохранена. Храни её отдельно от компьютера и не теряй пароль.',parent=self.root);return True
+        except Exception as ex:messagebox.showerror('Резервная копия',str(ex),parent=self.root);return False
+    def import_identity(self):
+        if not self.ready():return
+        path=filedialog.askopenfilename(parent=self.root,title='Восстановить профиль',filetypes=[('Socialmail','*.identity *.archive'),('Все файлы','*.*')])
+        if not path:return
+        code=simpledialog.askstring('Восстановление','Пароль резервной копии',show='*',parent=self.root)
+        if code is None:return
+        try:restored=backup.import_file(path,code)
+        except Exception as ex:messagebox.showerror('Восстановление',str(ex),parent=self.root);return
+        if self.d.get('email'):
+            if not messagebox.askyesno('Восстановление','Текущий профиль будет заменён, данные не объединяются. Сначала сохраним его полный архив. Продолжить?',parent=self.root):return
+            if not self.export_identity(True):return
+        if not messagebox.askyesno('Восстановить профиль','Восстановить '+restored['email']+'? После этого подключи почту заново.',parent=self.root):return
+        old=self.d.get('email')
+        previous=self.d
+        self.store.d=restored
+        try:self.store.save()
+        except Exception as ex:
+            self.store.d=previous;messagebox.showerror('Восстановление',str(ex),parent=self.root);return
+        if old:
+            try:ms.forget(old)
+            except Exception:pass
+        self.d=restored;self.cfg={};self.transport=None;self.active_group=''
+        self.appearance_mode=self.d.get('appearance','system')
+        if self.appearance_mode not in MODES:self.appearance_mode='system'
+        self.apply_theme();self.status.set('Профиль восстановлен. Подключи почту.');self.show('settings')
+    def change_address(self):
+        if not self.ready():return
+        if not self.d.get('email'):return
+        if not messagebox.askyesno('Сменить почту','Ключ и контакты сохранятся. Сначала сохрани зашифрованный полный архив. Затем подключи новый ящик. Друзья должны получить подписанное уведомление. Продолжить?',parent=self.root):return
+        if not self.export_identity(True):return
+        self.settings(migrate=True)
+    def notify_move(self):
+        if not self.require():return
+        item=next((x for x in self.d.get('migration_outbox',[]) if x['remaining']),None)
+        if not item:
+            messagebox.showinfo('Смена адреса','Нет ожидающих уведомлений.',parent=self.root);return
+        rs=item['remaining'][:20]
+        if not messagebox.askyesno('Уведомить друзей','Отправить подписанное уведомление этим адресатам?\n'+', '.join(rs),parent=self.root):return
+        def done(ok):
+            item['remaining']=[a for a in item['remaining'] if a not in ok]
+            self.store.save();self.show('settings')
+        self.deliver(item['event'],rs,done,'Сообщаю новый адрес…')
+    def render_settings(self):
+        self.title('Настройки','Все технические параметры находятся здесь, а не в ленте.')
+        c=self.card();label(c,'Оформление',size=15,bold=True).pack(fill='x')
+        label(c,'Цветовая тема приложения',MUTED).pack(fill='x',pady=(5,8))
+        self.theme_var=tk.StringVar(value=self.appearance_mode)
+        row=tk.Frame(c,bg=WHITE);row.pack(fill='x')
+        for mode,name in MODES.items():
+            ttk.Radiobutton(row,text=name,value=mode,variable=self.theme_var,command=self.choose_theme).pack(side='left',padx=(0,16))
+        label(c,'Системная тема следует настройкам Windows.',MUTED,wraplength=620).pack(fill='x',pady=(8,0))
+        c=self.card();label(c,'Почта',size=15,bold=True).pack(fill='x');label(c,self.d['email'] or 'Нет аккаунта',MUTED).pack(fill='x',pady=5)
+        button(c,'Подключить / изменить параметры',self.settings,True).pack(anchor='w',pady=4)
+        if self.transport or self.d.get('remember_mail'):button(c,'Отключить и забыть пароль',self.disconnect).pack(anchor='w',pady=4)
+        sort_var=tk.BooleanVar(value=self.d.get('sort_socialmail',False))
+        def change_sort():
+            if not self.ready():sort_var.set(self.d.get('sort_socialmail',False));return
+            self.d['sort_socialmail']=sort_var.get();self.store.save()
+            if sort_var.get() and self.transport:self.sync()
+        tk.Checkbutton(c,text='Перемещать письма Socialmail в отдельную папку',variable=sort_var,command=change_sort,bg=WHITE,fg=INK,activebackground=WHITE,activeforeground=INK,selectcolor=BG,font=FONT,wraplength=620,justify='left').pack(anchor='w',pady=(10,4))
+        self.sort_var=sort_var
+        label(c,'При обновлении ленты создаётся папка Socialmail и туда перемещаются только проверенные сообщения, уже сохранённые в приложении. Обычные письма не затрагиваются. Лента читает обе папки даже при выключенной сортировке.',MUTED,wraplength=620).pack(fill='x')
+        c=self.card();label(c,'Профиль и резервные копии',size=15,bold=True).pack(fill='x')
+        label(c,'Зашифрованная резервная копия ключа, подписок и групп. Полный архив также содержит историю. Пароль от почты не сохраняется в файле.',MUTED,wraplength=640).pack(fill='x',pady=6)
+        if self.d.get('email'):
+            label(c,'ID: '+backup.fingerprint(self.d)[:24],MUTED).pack(fill='x')
+            button(c,'Сохранить профиль',self.export_identity,True).pack(anchor='w',pady=3)
+            button(c,'Сохранить полный архив',lambda:self.export_identity(True)).pack(anchor='w',pady=3)
+            button(c,'Сменить почту',self.change_address).pack(anchor='w',pady=3)
+            pending=sum(len(x['remaining']) for x in self.d.get('migration_outbox',[]))
+            if pending:button(c,'Уведомить друзей о новом адресе · '+str(pending),self.notify_move,True).pack(anchor='w',pady=3)
+        button(c,'Восстановить профиль из файла',self.import_identity).pack(anchor='w',pady=3)
+        c=self.card();label(c,'Обсуждения',size=15,bold=True).pack(fill='x')
+        v=tk.BooleanVar(value=self.d.get('auto_share',False))
+        def change():
+            if not self.ready():v.set(self.d.get('auto_share',False));return
+            self.d['auto_share']=v.get();self.store.save()
+        tk.Checkbutton(c,text='Автоматически передавать комментарии моим читателям',variable=v,command=change,bg=WHITE,fg=INK,activebackground=WHITE,activeforeground=INK,selectcolor=BG,font=FONT,wraplength=620,justify='left').pack(anchor='w',pady=5)
+        self.auto_var=v
+        label(c,'Только читателям, которым уже доставлен этот пост. Если выключено, ответы передаются только по твоей кнопке под публикацией.',MUTED,wraplength=620).pack(fill='x')
+        c=self.card();label(c,'Конфиденциальность',size=15,bold=True).pack(fill='x')
+        label(c,'Фото с внешних сайтов загружаются только по твоему запросу. Нет рекламы, рекомендаций и телеметрии. Пароль приложения хранится в Windows только по твоему выбору. Это тестовая версия: сообщения не зашифрованы сквозным шифрованием.',MUTED,wraplength=650).pack(fill='x')
+if __name__=='__main__':
+    set_app_identity()
+    root=tk.Tk();App(root);root.mainloop()
