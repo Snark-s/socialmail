@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MPL-2.0
+﻿# SPDX-License-Identifier: MPL-2.0
 from pathlib import Path
 from PIL import Image,ImageDraw
 import struct,io
@@ -7,13 +7,19 @@ assets=Path(__file__).resolve().parent/'assets'
 im=Image.open(assets/'icon.webp').convert('RGBA')
 sizes=(16,24,32,40,48,64,128,256)
 def small_icon(size):
-    # Optical size variant: a bold ivory envelope on a deep teal tile.
-    n=size*4
+    # Optical mark: two people joined by a single envelope.
+    n=size*8
     tile=Image.new('RGBA',(n,n),(0,0,0,0));d=ImageDraw.Draw(tile)
     def p(v):return round(v*n/16)
-    d.rounded_rectangle((p(.5),p(.5),p(15.5),p(15.5)),radius=p(3),fill='#174b55')
-    d.rounded_rectangle((p(2.7),p(4.6),p(13.3),p(11.8)),radius=p(.8),fill='#fff0cc')
-    d.line([(p(3),p(5)),(p(8),p(8.7)),(p(13),p(5))],fill='#174b55',width=max(4,p(1)),joint='curve')
+    def rect(x,y,X,Y):return (p(x),p(y),p(X),p(Y))
+    teal='#174b55';ivory='#fff0cc';gold='#e8b85c'
+    d.rounded_rectangle(rect(.3,.3,15.7,15.7),radius=p(3),fill=teal)
+    for x,color in ((4.9,ivory),(11.1,gold)):
+        d.ellipse(rect(x-1.65,1.9,x+1.65,5.2),fill=color)
+        d.rounded_rectangle(rect(x-2.35,5.8,x+2.35,9.4),radius=p(1.65),fill=color)
+    d.rounded_rectangle(rect(1.85,7.65,14.15,14.05),radius=p(.85),fill=teal)
+    d.rounded_rectangle(rect(2.65,8.4,13.35,13.25),radius=p(.55),fill=ivory)
+    d.line([(p(2.95),p(8.7)),(p(8),p(11.25)),(p(13.05),p(8.7))],fill=teal,width=p(.95),joint='curve')
     return tile.resize((size,size),Image.Resampling.LANCZOS)
 def main():
     blobs=[]
