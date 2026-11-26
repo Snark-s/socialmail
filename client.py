@@ -70,7 +70,7 @@ def when(e):
 
 class App:
     def __init__(self,root,store_path=None,autoconnect=True):
-        self.root=root; install_paste(root); root.title('Socialmail 0.5.0'); root.geometry('1240x850'); root.minsize(860,600)
+        self.root=root; install_paste(root); root.title('Socialmail 0.5.1'); root.geometry('1240x850'); root.minsize(860,600)
         self.brand_icon=None
         try:
             root.iconbitmap(default=str(ASSETS/'socialmail.ico'))
@@ -82,6 +82,8 @@ class App:
         if self.appearance_mode not in MODES:self.appearance_mode='system'
         self.current_theme=None;self.apply_theme()
         self.cfg=self.d.get('config',{}); self.transport=None; self.busy=False; self.jobs=queue.Queue()
+        self.waiting=[];self.active_job=None;self.completing=False;self.exclusive=False;self.pending_keys=set()
+        root.protocol('WM_DELETE_WINDOW',self.close_app)
         self.page='feed'; self.setup=None; self.photos=[]; self.status=tk.StringVar(value='Нет подключения')
         style=ttk.Style(root); style.theme_use('clam'); style.configure('TEntry',padding=7,font=FONT)
         head=tk.Frame(root,bg=WHITE,padx=22,pady=9);head.pack(fill='x')
@@ -186,32 +188,73 @@ class App:
         getattr(self,'render_'+self.page)()
         self.content.update_idletasks();self.canvas.configure(scrollregion=self.canvas.bbox('all'));self.canvas.yview_moveto(pos)
     def ready(self):
-        if self.busy:messagebox.showinfo('Socialmail','Подожди завершения текущей операции.',parent=self.root);return False
+        if self.exclusive:
+            self.status.set('Меняется подключение почты. Повтори действие после подключения.')
+            return False
         return True
+    def account_idle(self):
+        if self.busy or self.waiting or self.completing or self.exclusive:
+            self.status.set('Для смены подключения или профиля дождись завершения почтовых операций.')
+            return False
+        return True
+    def close_app(self):
+        if self.busy or self.waiting:
+            if not messagebox.askyesno('Выход','Есть незавершённые операции. При выходе очередь не сохранится, а уже начатая отправка может завершиться частично. Выйти?',parent=self.root):return
+        self.root.destroy()
     def require(self):
         if not self.ready():return False
         if not self.transport:self.settings();return False
         return True
-    def work(self,caption,task,done,failed=None):
-        if not self.ready():return
-        self.busy=True;self.status.set(caption)
+    def work(self,caption,task,done,failed=None,*,background=False,exclusive=False,key=None,prepare=None):
+        if self.exclusive:return False
+        if exclusive and not self.account_idle():return False
+        if key is not None and key in self.pending_keys:
+            self.status.set('Это действие уже в очереди.');return False
+        if key is not None:self.pending_keys.add(key)
+        if exclusive:self.exclusive=True
+        job=(caption,task,done,failed,background,exclusive,key,prepare)
+        if background:self.waiting.append(job)
+        else:
+            i=next((i for i,j in enumerate(self.waiting) if j[4]),len(self.waiting))
+            self.waiting.insert(i,job)
+        if self.busy or self.completing:
+            self.status.set('В очереди: '+str(len(self.waiting))+' · '+caption)
+        else:self.start_next()
+        return True
+    def start_next(self):
+        if self.busy or self.completing or not self.waiting:return
+        job=self.waiting.pop(0)
+        caption,task,done,failed,background,exclusive,key,prepare=job
+        self.busy=True;self.active_job=job
+        self.status.set(caption+(' · В очереди: '+str(len(self.waiting)) if self.waiting else ''))
+        try:
+            if prepare:task=prepare()
+        except Exception as ex:
+            self.jobs.put((job,False,ex));return
         def runner():
-            try:self.jobs.put((done,failed,True,task()))
-            except Exception as ex:self.jobs.put((done,failed,False,ex))
+            try:self.jobs.put((job,True,task()))
+            except Exception as ex:self.jobs.put((job,False,ex))
         threading.Thread(target=runner,daemon=True).start()
     def poll_jobs(self):
+        if self.completing:return
         try:
             while True:
-                done,failed,ok,result=self.jobs.get_nowait();self.busy=False
+                job,ok,result=self.jobs.get_nowait()
+                caption,task,done,failed,background,exclusive,key,prepare=job
+                self.busy=False;self.active_job=None;self.completing=True
+                if exclusive:self.exclusive=False
+                if key is not None:self.pending_keys.discard(key)
                 try:
                     if ok:done(result)
                     elif failed:failed(result)
                     else:
-                        self.status.set('Не удалось выполнить операцию.')
-                        messagebox.showerror('Socialmail',self.friendly(result),parent=self.root)
+                        self.status.set('Не удалось выполнить операцию: '+self.friendly(result))
+                        if not background:messagebox.showerror('Socialmail',self.friendly(result),parent=self.root)
                 except Exception as ex:
-                    self.status.set('Не удалось сохранить изменения.')
-                    messagebox.showerror('Socialmail',self.friendly(ex),parent=self.root)
+                    self.status.set('Не удалось сохранить изменения: '+self.friendly(ex))
+                    if not background:messagebox.showerror('Socialmail',self.friendly(ex),parent=self.root)
+                finally:self.completing=False
+                self.start_next()
         except queue.Empty:pass
         self.root.after(100,self.poll_jobs)
     def friendly(self,ex):
@@ -228,7 +271,7 @@ class App:
         if code:self.connect(self.cfg,code,True,quiet=True)
         else:self.status.set('Подключи почту заново: сохранённый пароль недоступен.')
     def settings(self,migrate=False):
-        if not self.ready():return
+        if not self.account_idle():return
         if self.setup and self.setup.winfo_exists():self.setup.lift();return
         w=tk.Toplevel(self.root);self.setup=w;w.title('Подключение почты');w.geometry('560x660');w.configure(bg=WHITE);w.transient(self.root)
         w.columnconfigure(0,weight=1)
@@ -271,7 +314,7 @@ class App:
             else:provider.set('Другая почта')
             update()
         def go():
-            if not self.ready():return
+            if not self.account_idle():return
             try:
                 a=address(email.get());p=provider.get()
                 if migrate:ident.prepare(self.d,a)
@@ -315,20 +358,22 @@ class App:
         def fail(ex):
             self.status.set('Не удалось подключить почту.')
             if not quiet:messagebox.showerror('Подключение',self.friendly(ex),parent=dialog or self.root)
-        self.work('Проверяю вход в почту (без отправки писем)…',mail.test_connection,done,fail)
+        self.work('Проверяю вход в почту (без отправки писем)…',mail.test_connection,done,fail,exclusive=True)
     def disconnect(self):
-        if not self.ready():return
+        if not self.account_idle():return
         try:ms.forget(self.d['email'])
         except Exception:pass
         self.d['remember_mail']=False;self.d['auto_share']=False;self.store.save();self.transport=None;self.status.set('Почта отключена. Лента сохранена.');self.show()
     def timer(self):
-        if self.transport and not self.busy:self.sync()
+        if self.transport and not self.busy and not self.waiting and not self.exclusive:self.sync()
         self.root.after(45000,self.timer)
     def sync(self,manual=False):
         if not self.transport:
             if manual:self.settings()
             return
-        if self.busy:return
+        if self.exclusive or 'sync' in self.pending_keys or 'sort' in self.pending_keys:
+            if manual:self.status.set('Лента уже обновляется.')
+            return
         mail=self.transport
         def done(rows):
             n=bad=0
@@ -351,15 +396,15 @@ class App:
                     finish((f'В Socialmail перемещено: {count}. ' if count else '')+note)
                 def sorted_fail(ex):
                     finish('Сортировка не подтверждена сервером. Проверь папку Socialmail; лента сохранена.')
-                self.work('Сортирую письма Socialmail…',lambda:mail.sort_socialmail(selected),sorted_ok,sorted_fail)
+                self.work('Сортирую письма Socialmail…',lambda:mail.sort_socialmail(selected),sorted_ok,sorted_fail,background=True,key='sort',prepare=lambda:(lambda:mail.sort_socialmail(selected)) if self.d.get('sort_socialmail',False) else (lambda:(0,'Сортировка выключена.')))
             else:finish()
         def fail(ex):
             self.status.set('Не удалось обновить ленту: '+self.friendly(ex))
             if manual:messagebox.showerror('Обновление',self.friendly(ex),parent=self.root)
-        self.work('Обновляю ленту…',mail.fetch_socialmail,done,fail)
-    def deliver(self,e,rs,done,caption='Отправляю…',fail=None):
+        self.work('Обновляю ленту…',mail.fetch_socialmail,done,fail,background=True,key='sync')
+    def deliver(self,e,rs,done,caption='Отправляю…',fail=None,guard=None):
         rs=list(dict.fromkeys(rs))
-        if not rs:done([]);return
+        if not rs:done([]);return True
         if not self.require():return
         if len(rs)>20:messagebox.showwarning('Socialmail','В тестовой версии максимум 20 адресатов за одну операцию.',parent=self.root);return
         mail=self.transport;known=dict(self.d['events'])
@@ -373,7 +418,15 @@ class App:
         def failed(ex):
             if fail:fail()
             self.status.set('Отправка не подтверждена.');messagebox.showerror('Отправка',self.friendly(ex),parent=self.root)
-        self.work(caption,lambda:mail.send(e,rs,known),finished,failed)
+        k=e['kind'];p=e['payload']
+        key=('send',k,e.get('target'),p.get('post'),p.get('comment')) if k in {'follow','accept','unfollow','history_request','react','delete_post','delete_comment','address_move'} else ('relay',p['event']['id']) if k=='relay' else ('send',e['id'])
+        def prepare():
+            if self.transport is not mail:raise ValueError('Подключение изменилось. Отправка отменена.')
+            if any(ident.current(self.d,a)!=a for a in rs):raise ValueError('Адрес получателя изменился. Проверь адрес и отправь заново.')
+            if k in ('post','relay') and any(self.d['followers'].get(a)!='active' for a in rs):raise ValueError('Состав подписчиков изменился. Проверь аудиторию и отправь заново.')
+            if guard:guard()
+            return lambda:mail.send(e,rs,known)
+        return self.work(caption,lambda:mail.send(e,rs,known),finished,failed,key=key,prepare=prepare)
     def group_tabs(self):
         names=['']+list(fg.groups(self.d))
         if self.active_group not in names:self.active_group=''
@@ -577,7 +630,10 @@ class App:
                 if w.winfo_exists():w.destroy()
                 self.status.set(f'История: принято почтой {len(ok)}, ошибок {len(errors)}.');self.show('friends')
                 if errors:messagebox.showwarning('История','Часть публикаций не отправлена. Запрос сохранён.',parent=self.root)
-            self.work('Отправляю выбранную историю…',lambda:mail.send_archive(chosen,reader),done)
+            def check_history():
+                if self.transport is not mail or any(p['id'] not in {x['id'] for x in life.archive(self.d,reader)} for p in chosen):raise ValueError('Архив или подписка изменились. Выбери публикации заново.')
+                return lambda:mail.send_archive(chosen,reader)
+            self.work('Отправляю выбранную историю…',lambda:mail.send_archive(chosen,reader),done,key=('history',request['id']),prepare=check_history)
         button(f,'Отправить выбранное',send,True).pack(anchor='e',pady=6)
     def dismiss_history(self,e):
         if not self.ready():return
@@ -699,15 +755,22 @@ class App:
                 if mode!='private' and not rs:raise ValueError('Нет подтверждённых читателей. Выбери другую группу или «Только я».')
                 e=self.store.make('post',rich.payload(editor.blocks()))
                 def done(ok):
-                    if rs and not ok:return
+                    if rs and not ok:
+                        if w.winfo_exists():publish.configure(state='normal')
+                        return
                     self.d.setdefault('audiences',{})[e['id']]=ok
                     self.d.setdefault('post_scopes',{})[e['id']]={'mode':mode,'group':name}
                     self.store.record(e)
                     if w.winfo_exists():w.destroy()
                     self.show('feed')
-                self.deliver(e,rs,done,'Публикую…')
+                publish.configure(state='disabled')
+                def unlock():
+                    if w.winfo_exists():publish.configure(state='normal')
+                def check_audience():
+                    if fg.recipients(self.d,mode,name)!=rs:raise ValueError('Аудитория изменилась. Проверь получателей и нажми «Опубликовать» снова.')
+                if not self.deliver(e,rs,done,'Публикую…',unlock,guard=check_audience):unlock()
             except Exception as ex:messagebox.showerror('Публикация',str(ex),parent=w)
-        button(f,'Опубликовать',send,True).pack(anchor='e',pady=8)
+        publish=button(f,'Опубликовать',send,True);publish.pack(anchor='e',pady=8)
         if initial:w.after(120,lambda:editor.add_kind(initial))
     def comment(self,p,parent=None):
         if not self.require():return
@@ -736,7 +799,7 @@ class App:
             if rs:result.append((e,rs))
         return result
     def share_next(self,p=None):
-        if self.busy or not self.transport:return
+        if self.exclusive or not self.transport:return
         pending=self.pending(p)
         if not pending:return
         e,rs=pending[0];wrapper=self.store.make('relay',{'event':e})
@@ -802,6 +865,8 @@ class App:
         self.deliver(reply,[a],done)
     def dismiss(self,e):
         if not self.ready():return
+        if ('send','accept',e['author'],None,None) in self.pending_keys:
+            self.status.set('Принятие этого запроса уже в очереди.');return
         self.d['seen'].append(e['id']);self.store.save();self.show('friends')
     def unfollow(self,a):
         if not self.require():return
@@ -812,6 +877,8 @@ class App:
         e=self.store.make('unfollow',{},a);self.deliver(e,[a],lambda _:None)
     def remove_follower(self,a):
         if not self.ready():return
+        if ('send','accept',a,None,None) in self.pending_keys:
+            self.status.set('Принятие подписки ещё выполняется.');return
         if messagebox.askyesno('Читатель','Прекратить отправлять публикации этому человеку?',parent=self.root):
             self.d['followers'].pop(a,None)
             if a not in self.d['following']:fg.forget_contact(self.d,a)
@@ -842,7 +909,7 @@ class App:
             messagebox.showinfo('Резервная копия','Зашифрованная копия сохранена. Храни её отдельно от компьютера и не теряй пароль.',parent=self.root);return True
         except Exception as ex:messagebox.showerror('Резервная копия',str(ex),parent=self.root);return False
     def import_identity(self):
-        if not self.ready():return
+        if not self.account_idle():return
         path=filedialog.askopenfilename(parent=self.root,title='Восстановить профиль',filetypes=[('Socialmail','*.identity *.archive'),('Все файлы','*.*')])
         if not path:return
         code=simpledialog.askstring('Восстановление','Пароль резервной копии',show='*',parent=self.root)
@@ -853,6 +920,7 @@ class App:
             if not messagebox.askyesno('Восстановление','Текущий профиль будет заменён, данные не объединяются. Сначала сохраним его полный архив. Продолжить?',parent=self.root):return
             if not self.export_identity(True):return
         if not messagebox.askyesno('Восстановить профиль','Восстановить '+restored['email']+'? После этого подключи почту заново.',parent=self.root):return
+        if not self.account_idle():return
         old=self.d.get('email')
         previous=self.d
         self.store.d=restored
@@ -867,7 +935,7 @@ class App:
         if self.appearance_mode not in MODES:self.appearance_mode='system'
         self.apply_theme();self.status.set('Профиль восстановлен. Подключи почту.');self.show('settings')
     def change_address(self):
-        if not self.ready():return
+        if not self.account_idle():return
         if not self.d.get('email'):return
         if not messagebox.askyesno('Сменить почту','Ключ и контакты сохранятся. Сначала сохрани зашифрованный полный архив. Затем подключи новый ящик. Друзья должны получить подписанное уведомление. Продолжить?',parent=self.root):return
         if not self.export_identity(True):return
