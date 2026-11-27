@@ -12,6 +12,7 @@ import lifecycle as life
 import friend_directory as directory
 import avatar_codec
 import social_features as social
+import email_readers as legacy
 import identity_backup as backup
 import imap_folders
 import rich_content as rich
@@ -73,7 +74,7 @@ def when(e):
 
 class App:
     def __init__(self,root,store_path=None,autoconnect=True):
-        self.root=root; install_paste(root); root.title('Socialmail 0.6.0'); root.geometry('1240x850'); root.minsize(860,600)
+        self.root=root; install_paste(root); root.title('Socialmail 0.6.1'); root.geometry('1240x850'); root.minsize(860,600)
         self.brand_icon=None
         try:
             root.iconbitmap(default=str(ASSETS/'socialmail.ico'))
@@ -411,6 +412,7 @@ class App:
                     if e and self.store.receive(e):
                         n+=1
                         if e['kind']=='accept':accepted.append(e['author'])
+                    elif e is None and legacy.receive(self.store,row.raw):n+=1
                 except Exception:bad+=1
             report=f'Лента обновлена. Новых событий: {n}.'+(f' Отклонено: {bad}.' if bad else '')
             if n:self.show(keep=True)
@@ -434,7 +436,7 @@ class App:
         def fail(ex):
             self.status.set('Не удалось обновить ленту: '+self.friendly(ex))
             if manual:messagebox.showerror('Обновление',self.friendly(ex),parent=self.root)
-        self.work('Обновляю ленту…',mail.fetch_socialmail,done,fail,background=True,key='sync')
+        self.work('Обновляю ленту…',lambda:mail.fetch_socialmail(True) if legacy.readers(self.d) else mail.fetch_socialmail(),done,fail,background=True,key='sync')
     def deliver(self,e,rs,done,caption='Отправляю…',fail=None,guard=None):
         rs=list(dict.fromkeys(rs))
         if not rs:done([]);return True
@@ -456,9 +458,13 @@ class App:
         def prepare():
             if self.transport is not mail:raise ValueError('Подключение изменилось. Отправка отменена.')
             if any(ident.current(self.d,a)!=a for a in rs):raise ValueError('Адрес получателя изменился. Проверь адрес и отправь заново.')
-            if k in ('post','relay') and any(self.d['followers'].get(a)!='active' for a in rs):raise ValueError('Состав подписчиков изменился. Проверь аудиторию и отправь заново.')
+            if k in ('post','relay','mail_comment') and any(self.d['followers'].get(a)!='active' for a in rs):raise ValueError('Состав подписчиков изменился. Проверь аудиторию и отправь заново.')
             if guard:guard()
-            return lambda:mail.send(e,rs,known)
+            entries={a:legacy.readers(self.d)[a].copy() for a in rs if legacy.active(self.d,a)}
+            if k=='mail_comment':
+                post=self.d['events'].get(p['post'])
+                if not post or life.deleted(self.d,post) or any(a not in self.d.get('audiences',{}).get(p['post'],[]) or not life.may_relay(self.d,e,a) for a in rs):raise ValueError('Аудитория комментария изменилась.')
+            return (lambda:mail.send(e,rs,known,entries)) if entries else (lambda:mail.send(e,rs,known))
         return self.work(caption,lambda:mail.send(e,rs,known),finished,failed,key=key,prepare=prepare)
     def group_tabs(self):
         names=['']+list(fg.groups(self.d))
@@ -673,7 +679,7 @@ class App:
                     if reader not in audience:audience.append(reader)
                     self.d.setdefault('history_grants',{}).setdefault(pid,{})[reader]=datetime.now(timezone.utc).isoformat()
                     # Do not disclose discussion events already stored before granting archive access.
-                    self.d['sent'].extend(x['id']+'|'+reader for x in self.d['events'].values() if x['kind'] in {'comment','react','delete_comment'} and x['payload']['post']==pid)
+                    self.d['sent'].extend(x['id']+'|'+reader for x in self.d['events'].values() if x['kind'] in {'comment','react','delete_comment','mail_comment'} and x['payload']['post']==pid)
                 if request and ok and not errors:self.d['seen'].append(request['id'])
                 self.store.save()
                 if w.winfo_exists():w.destroy()
@@ -681,7 +687,8 @@ class App:
                 if errors:messagebox.showwarning('История','Часть публикаций не отправлена. Запрос сохранён.',parent=self.root)
             def check_history():
                 if self.transport is not mail or any(p['id'] not in {x['id'] for x in life.archive(self.d,reader,group)} for p in chosen):raise ValueError('Архив или подписка изменились. Выбери публикации заново.')
-                return lambda:mail.send_archive(chosen,reader)
+                entry=legacy.readers(self.d)[reader].copy() if legacy.active(self.d,reader) else None
+                return (lambda:mail.send_archive(chosen,reader,entry)) if entry else (lambda:mail.send_archive(chosen,reader))
             self.work('Отправляю выбранную историю…',lambda:mail.send_archive(chosen,reader),done,key=('history',reader,group),prepare=check_history)
         button(f,'Отправить выбранное',send,True).pack(anchor='e',pady=6)
     def dismiss_history(self,e):
@@ -864,7 +871,7 @@ class App:
         return max(candidates,key=lambda e:(e['payload']['revision'],e['id']),default=None)
     def send_avatar(self,e,readers):
         if not self.transport:return
-        readers=sorted(set(readers))
+        readers=sorted(set(a for a in readers if not legacy.active(self.d,a)))
         for start in range(0,len(readers),20):
             batch=readers[start:start+20]
             def guard(batch=batch):
@@ -929,9 +936,9 @@ class App:
             label(row,url,MUTED,wraplength=420).pack(side='left',fill='x',expand=True)
             button(row,'Открыть',lambda u=url:webbrowser.open(u)).pack(side='right')
             button(row,'Показать фото',lambda u=url,container=c:self.preview(u,container)).pack(side='right',padx=4)
-        ev=[e for e in self.d['events'].values() if e['kind'] in {'comment','react'} and e['payload']['post']==p['id'] and not life.deleted(self.d,e)]
+        ev=[e for e in self.d['events'].values() if e['kind'] in {'comment','react','mail_comment'} and e['payload']['post']==p['id'] and not life.deleted(self.d,e)]
         ev.sort(key=lambda e:(datetime.fromisoformat(e['time']).timestamp(),e['id']))
-        reacts={ident.current(self.d,e['author']):e['payload']['reaction'] for e in ev if e['kind']=='react'}; comments=[e for e in ev if e['kind']=='comment']
+        reacts={ident.current(self.d,e['author']):e['payload']['reaction'] for e in ev if e['kind']=='react'}; comments=[e for e in ev if e['kind'] in {'comment','mail_comment'}]
         row=tk.Frame(c,bg=WHITE);row.pack(fill='x',pady=(10,5))
         liked=reacts.get(self.d['email'])=='like'
         button(row,('♥' if liked else '♡')+'  '+str(sum(v=='like' for v in reacts.values())),lambda:self.react(p,liked)).pack(side='left')
@@ -939,11 +946,12 @@ class App:
         if own and self.pending(p):button(row,'Поделиться ответами',lambda:self.share_next(p)).pack(side='right')
         for e in comments:
             r=tk.Frame(c,bg=COMMENT,padx=10,pady=7);r.pack(fill='x',pady=3)
-            label(r,self.display_name(e['author'])+'  ·  '+when(e),MUTED,COMMENT,size=10,bold=True).pack(fill='x')
+            name=(self.d.get('mail_comment_readers',{}).get(e['id'],'Почтовый читатель')+' · без подписи') if e['kind']=='mail_comment' else self.display_name(e['author'])
+            label(r,name+'  ·  '+when(e),MUTED,COMMENT,size=10,bold=True).pack(fill='x')
             label(r,e['payload']['text'],bg=COMMENT,wraplength=610).pack(fill='x')
             actions=tk.Frame(r,bg=COMMENT);actions.pack(fill='x')
-            button(actions,'Ответить',lambda q=e:self.comment(p,q['id'])).pack(side='right')
-            if ident.own(self.d,e):button(actions,'Удалить',lambda q=e:self.delete_comment(p,q)).pack(side='right',padx=5)
+            if e['kind']=='comment':button(actions,'Ответить',lambda q=e:self.comment(p,q['id'])).pack(side='right')
+            if e['kind']=='comment' and ident.own(self.d,e):button(actions,'Удалить',lambda q=e:self.delete_comment(p,q)).pack(side='right',padx=5)
     def render_blocks(self,parent,blocks):
         from PIL import Image,ImageTk
         for b in blocks:
@@ -1058,20 +1066,21 @@ class App:
     def pending(self,p=None):
         result=[]
         for e in self.d['events'].values():
-            if e['kind'] not in {'comment','react','delete_comment'}:continue
+            if e['kind'] not in {'comment','react','delete_comment','mail_comment'}:continue
             if life.deleted(self.d,e):continue
             post=self.d['events'].get(e['payload']['post'])
             if not post or not ident.own(self.d,post) or life.deleted(self.d,post) or (p and post['id']!=p['id']):continue
-            if ident.current(self.d,e['target'])!=self.d['email']:continue
-            rs=[a for a in self.d.get('audiences',{}).get(post['id'],[]) if a in self.d['followers'] and a!=ident.current(self.d,e['author']) and e['id']+'|'+a not in self.d['sent']]
-            rs=[a for a in rs if life.may_relay(self.d,e,a)]
+            if e['kind']!='mail_comment' and ident.current(self.d,e['target'])!=self.d['email']:continue
+            sender=self.d.get('mail_comment_readers',{}).get(e['id']) if e['kind']=='mail_comment' else ident.current(self.d,e['author'])
+            rs=[a for a in self.d.get('audiences',{}).get(post['id'],[]) if self.d['followers'].get(a)=='active' and a!=sender and e['id']+'|'+a not in self.d['sent']]
+            rs=[a for a in rs if life.may_relay(self.d,e,a) and (not legacy.active(self.d,a) or e['kind'] in {'comment','mail_comment'})]
             if rs:result.append((e,rs))
         return result
     def share_next(self,p=None):
         if self.exclusive or not self.transport:return
         pending=self.pending(p)
         if not pending:return
-        e,rs=pending[0];wrapper=self.store.make('relay',{'event':e})
+        e,rs=pending[0];wrapper=e if e['kind']=='mail_comment' else self.store.make('relay',{'event':e})
         def done(ok):
             self.d['sent'].extend(e['id']+'|'+a for a in ok);self.store.save();self.show(keep=True)
         def fail():
@@ -1135,10 +1144,61 @@ class App:
                     self.show('friends')
             self.deliver(e,[reader],done,'Отправляю список друзей…',guard=check)
         button(f,'Отправить выбранное',send,True).pack(anchor='e',pady=8)
+    def invite_email_reader(self):
+        if not self.require():return
+        raw=simpledialog.askstring('Пригласить по почте','Email человека, который будет читать записи без приложения:',parent=self.root)
+        if not raw:return
+        try:
+            a=address(raw)
+            if not messagebox.askyesno('Приглашение','Отправить одно приглашение на '+a+'? До ответа публикации отправляться не будут.',parent=self.root):return
+            if ('email-invite',a) in self.pending_keys:return
+            entry=legacy.invite(self.d,a);self.store.save()
+            mail=self.transport
+            def prepare():
+                if self.transport is not mail or legacy.readers(self.d).get(a)!=entry or entry['status']!='pending':raise ValueError('Приглашение отменено.')
+                return lambda:mail.send_invitation(a,entry.copy())
+            def done(_):
+                self.status.set('Приглашение принято почтовым сервером. Ждём ответа.');self.show('friends')
+            self.work('Отправляю приглашение…',lambda:mail.send_invitation(a,entry.copy()),done,key=('email-invite',a),prepare=prepare)
+        except Exception as ex:messagebox.showerror('Приглашение',str(ex),parent=self.root)
+    def cancel_email_invite(self,a):
+        if not self.ready():return
+        legacy.revoke(self.d,a);self.store.save();self.show('friends')
+    def review_email_comment(self,key,approve):
+        if not self.ready():return
+        try:
+            if approve:legacy.approve(self.store,key)
+            else:
+                self.d.get('email_comments_pending',{}).pop(key,None);self.store.save()
+            self.show(keep=True)
+        except Exception as ex:messagebox.showwarning('Почтовый комментарий',str(ex),parent=self.root)
+    def render_email_requests(self):
+        pending=[a for a,e in legacy.readers(self.d).items() if e['status']=='pending']
+        if pending:
+            c=self.card();label(c,'Приглашения по почте · '+str(len(pending)),size=15,bold=True).pack(fill='x')
+            for a in pending:
+                row=tk.Frame(c,bg=WHITE);row.pack(fill='x',pady=4)
+                label(row,a+' · ждём ответа').pack(side='left')
+                button(row,'Отменить',lambda a=a:self.cancel_email_invite(a)).pack(side='right')
+        comments=self.d.get('email_comments_pending',{})
+        if comments:
+            c=self.card();label(c,'Комментарии из почты · '+str(len(comments)),size=15,bold=True).pack(fill='x')
+            label(c,'Ответы без цифровой подписи. Одобрение добавляет комментарий к твоей записи; отправить другим читателям можно отдельно.',MUTED,wraplength=680).pack(fill='x',pady=6)
+            for key,item in list(comments.items()):
+                row=tk.Frame(c,bg=COMMENT,padx=10,pady=8);row.pack(fill='x',pady=5)
+                label(row,item['reader']+' · по почте',MUTED,COMMENT,bold=True).pack(fill='x')
+                post=self.d['events'].get(item['post'])
+                if post:label(row,'К записи: '+post['payload']['text'][:90],MUTED,COMMENT,wraplength=640).pack(fill='x')
+                label(row,item['text'],bg=COMMENT,wraplength=640).pack(fill='x',pady=4)
+                bar=tk.Frame(row,bg=COMMENT);bar.pack(fill='x')
+                button(bar,'Добавить комментарий',lambda k=key:self.review_email_comment(k,True),True).pack(side='right')
+                button(bar,'Отклонить',lambda k=key:self.review_email_comment(k,False)).pack(side='right',padx=5)
     def render_friends(self):
         self.title('Друзья','Подписки и личные группы. Никто кроме тебя не видит твои списки.')
         self.group_tabs()
         c=self.card();button(c,'＋ Подписаться на человека',self.follow,True).pack(anchor='w')
+        button(c,'＋ Пригласить по обычной почте',self.invite_email_reader).pack(anchor='w',pady=6)
+        self.render_email_requests()
         req=self.store.requests();c=self.card();label(c,'Запросы на подписку · '+str(len(req)),size=15,bold=True).pack(fill='x')
         if not req:label(c,'Новых запросов нет.',MUTED).pack(fill='x',pady=5)
         for e in req:
@@ -1180,9 +1240,10 @@ class App:
         readers=[a for a in self.d['followers'] if a in people]
         if not readers:label(c,'Пока никого.',MUTED).pack(fill='x',pady=5)
         for a in readers:
-            row=tk.Frame(c,bg=WHITE);row.pack(fill='x',pady=4);label(row,a).pack(side='left');button(row,'Убрать',lambda addr=a:self.remove_follower(addr)).pack(side='right')
+            row=tk.Frame(c,bg=WHITE);row.pack(fill='x',pady=4);label(row,a+(' · по почте, без подписи' if legacy.active(self.d,a) else '')).pack(side='left');button(row,'Убрать',lambda addr=a:self.remove_follower(addr)).pack(side='right')
             button(row,'В группы',lambda addr=a:self.edit_contact_groups(addr)).pack(side='right',padx=5)
-            if self.d['followers'].get(a)=='active':button(row,'Мой адрес: '+('виден' if directory.own_permission(self.d,a) else 'скрыт'),lambda addr=a:self.directory_permission(addr)).pack(side='right',padx=4)
+            if legacy.active(self.d,a):button(row,'История',lambda addr=a:self.share_history(None,reader=addr)).pack(side='right',padx=4)
+            elif self.d['followers'].get(a)=='active':button(row,'Мой адрес: '+('виден' if directory.own_permission(self.d,a) else 'скрыт'),lambda addr=a:self.directory_permission(addr)).pack(side='right',padx=4)
     def follow(self):
         if not self.require():return
         a=simpledialog.askstring('Подписка','Почтовый адрес человека',parent=self.root)
@@ -1202,7 +1263,7 @@ class App:
         a=e['author'];reply=self.store.make('accept',{},a)
         def done(ok):
             if ok:
-                self.store.pin(e);self.d['followers'][a]='active';self.d['seen'].append(e['id']);self.store.save();self.show('friends')
+                self.store.pin(e);legacy.revoke(self.d,a);self.d['followers'][a]='active';self.d['seen'].append(e['id']);self.store.save();self.show('friends')
                 profile=social.latest_profile(self.d,self.d['email'])
                 if profile and profile['author']==self.d['email']:self.send_profile(profile,[a])
                 av=self.avatar_event(self.d['email'])
@@ -1225,7 +1286,7 @@ class App:
         if ('send','accept',a,None,None) in self.pending_keys:
             self.status.set('Принятие подписки ещё выполняется.');return
         if messagebox.askyesno('Читатель','Прекратить отправлять публикации этому человеку?',parent=self.root):
-            self.d['followers'].pop(a,None)
+            self.d['followers'].pop(a,None);legacy.revoke(self.d,a)
             if a not in self.d['following']:fg.forget_contact(self.d,a)
             self.d['seen'].extend(e['id'] for e in self.d['events'].values() if e['kind']=='follow' and e['author']==a)
             self.store.save();self.show('friends')

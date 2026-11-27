@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: MPL-2.0
+# SPDX-License-Identifier: MPL-2.0
 """Selective IMAP sorting. No STORE, COPY fallback, DELETE or EXPUNGE."""
 import re
 from dataclasses import dataclass
@@ -20,11 +20,15 @@ def validity(s):
         return data[0]
     return None
 
-def selected_rows(s,folder):
+def selected_rows(s,folder,include_replies=False):
     version=validity(s)
     typ,data=s.uid('search',None,'HEADER','Socialmail-Version','1')
     if typ!='OK':raise RuntimeError('IMAP: поиск Socialmail не удался.')
-    for uid in (data[0] or b'').split()[-LIMIT:]:
+    ids=(data[0] or b'').split()[-LIMIT:]
+    if include_replies:
+        typ,reply=s.uid('search',None,'HEADER','Subject','SM-REPLY')
+        if typ=='OK' and reply:ids+= (reply[0] or b'').split()[-LIMIT:]
+    for uid in dict.fromkeys(ids):
         if not re.fullmatch(rb'[1-9][0-9]*',uid):continue
         typ,size=s.uid('fetch',uid,'(RFC822.SIZE)')
         if typ!='OK' or not size or size[0] is None:continue
@@ -37,12 +41,12 @@ def selected_rows(s,folder):
                 if isinstance(part,tuple) and isinstance(part[1],bytes) and len(part[1])<=MAIL_LIMIT:
                     yield Item(folder,uid,version,part[1])
 
-def read(s):
+def read(s,include_replies=False):
     rows=[]
     if s.select(FOLDER,readonly=True)[0]=='OK':
-        rows.extend(selected_rows(s,FOLDER))
+        rows.extend(selected_rows(s,FOLDER,include_replies))
     if s.select('INBOX',readonly=True)[0]!='OK':raise RuntimeError('Не удалось открыть входящие.')
-    rows.extend(selected_rows(s,'INBOX'))
+    rows.extend(selected_rows(s,'INBOX',include_replies))
     return rows
 
 def candidates(store,rows):

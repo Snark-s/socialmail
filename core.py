@@ -37,6 +37,9 @@ class Store:
             d['followers'].pop(a,None)
         elif k=='post':
             if d['following'].get(a)!='active' or d['pins'].get(a)!=e['key']: return False
+        elif k=='mail_comment':
+            post=d['events'].get(p['post'])
+            if not post or post['kind']!='post' or deleted(d,post) or ident.current(d,post['author'])!=a or post['key']!=e['key'] or d['following'].get(a)!='active' or d['pins'].get(a)!=e['key']:return False
         elif k=='delete_post':
             if d['pins'].get(a)!=e['key']:return False
             old=d['events'].get(p['post'])
@@ -73,7 +76,7 @@ class Store:
         d['events'][e['id']]=e; self.save(); return True
     def record(self,e): self.d['events'][e['id']]=e; self.save()
     def requests(self):
-        return [e for e in self.d['events'].values() if e['kind']=='follow' and ident.current(self.d,e.get('target'))==self.d['email'] and ident.current(self.d,e['author'])!=self.d['email'] and self.d['followers'].get(ident.current(self.d,e['author']))!='active' and e['id'] not in self.d['seen']]
+        return [e for e in self.d['events'].values() if e['kind']=='follow' and ident.current(self.d,e.get('target'))==self.d['email'] and ident.current(self.d,e['author'])!=self.d['email'] and (self.d['followers'].get(ident.current(self.d,e['author']))!='active' or ident.current(self.d,e['author']) in self.d.get('email_readers',{})) and e['id'] not in self.d['seen']]
 
 class Mail:
     def __init__(self,cfg,password): self.c=cfg; self.p=password
@@ -106,7 +109,12 @@ class Mail:
             raise RuntimeError(f'SMTP (исходящая почта): IMAP работает, но отправка не авторизована. Код SMTP: {ex.smtp_code}. Проверь пароль приложения и разрешения.') from None
         except smtplib.SMTPException:
             raise RuntimeError('SMTP (исходящая почта): не удалось завершить проверку подключения. IMAP работает.') from None
-    def send(self,e,recipients,known=None):
+    def send_invitation(self,to,entry):
+        from email_readers import invitation
+        with self.smtp_connection() as s:s.send_message(invitation(self.c['email'],to,entry))
+    def send(self,e,recipients,known=None,email_entries=None):
+        from email_readers import publication,comment_mail
+        email_entries=email_entries or {}
         # Deliberate small-session limit, no implicit retries.
         recipients=list(dict.fromkeys(recipients))
         if len(recipients)>20: raise ValueError('Лимит прототипа: 20 адресатов')
@@ -114,15 +122,20 @@ class Mail:
         ctx=ssl.create_default_context(); done=[]; errors=[]
         with self.smtp_connection() as s:
             for r in recipients:
-                try: s.send_message(mail(e,r,known)); done.append(r)
+                try:
+                    if r in email_entries and e['kind']=='post':m=publication(e,r,email_entries[r])
+                    elif r in email_entries and (e['kind']=='mail_comment' or (e['kind']=='relay' and e['payload']['event']['kind']=='comment')):m=comment_mail(e,r,email_entries[r])
+                    else:m=mail(e,r,known)
+                    s.send_message(m);done.append(r)
                 except Exception as ex: errors.append((r,str(ex)))
         return done,errors
-    def send_archive(self,events,reader):
+    def send_archive(self,events,reader,email_entry=None):
+        from email_readers import publication
         if len(events)>10:raise ValueError('Максимум 10 публикаций за раз.')
         done=[];errors=[]
         with self.smtp_connection() as s:
             for e in events:
-                try:s.send_message(mail(e,reader));done.append(e['id'])
+                try:s.send_message(publication(e,reader,email_entry) if email_entry else mail(e,reader));done.append(e['id'])
                 except Exception as ex:errors.append((e['id'],str(ex)))
         return done,errors
     @contextmanager
@@ -131,10 +144,10 @@ class Mail:
         with imaplib.IMAP4_SSL(self.c['imap'],int(self.c.get('imap_port',993)),ssl_context=ctx,timeout=25) as s:
             s.login(self.c.get('imap_user',self.c['email']),self.p)
             yield s
-    def fetch_socialmail(self):
+    def fetch_socialmail(self,include_replies=False):
         import imap_folders
         with self.imap_connection() as s:
-            return imap_folders.read(s)
+            return imap_folders.read(s,include_replies)
     def fetch(self):
         for item in self.fetch_socialmail():yield item.raw
     def sort_socialmail(self,rows):

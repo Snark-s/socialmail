@@ -58,3 +58,6 @@ See the latest section of [SPEC.md](SPEC.md) for signed avatars and consent-base
 
 ## 0.6.0 additions
 The latest SPEC.md section defines signed `profile`, `direct_message`, and optional rich-post `album`. `social_features.py` implements local projections and contact authorization. Direct messages must never be relayed or included in post history. Album titles travel with individual posts; no server-side catalog or album-wide access grant exists. Tests: `test_social_features.py`, `smoke_social_pages.py`.
+
+## 0.6.1 additions
+`email_readers.py` implements opt-in ordinary-mail invitations, HMAC reply capabilities, MIME projections and manual comment approval. Do not treat a reply capability as an Ed25519 identity. `mail_comment` is signed by the post author and must be rendered as an unsigned reader comment, not as the reader's verified signature. Do not send the reader address to other participants. See SPEC.md for format, USER-GUIDE.md for workflow. Tests: test_email_readers.py, smoke_email_readers.py.

@@ -10,7 +10,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.exceptions import InvalidSignature
 
 MIME='application/vnd.socialmail.event+json' # experimental, not registered
-KINDS={'follow','accept','unfollow','post','comment','relay','react','delete_post','delete_comment','history_request','address_move','friend_permission','friend_list_request','friend_list','avatar','profile','direct_message'}
+KINDS={'follow','accept','unfollow','post','comment','relay','react','delete_post','delete_comment','history_request','address_move','friend_permission','friend_list_request','friend_list','avatar','profile','direct_message','mail_comment'}
 LIMIT=65536
 import rich_content as rich
 import avatar_codec
@@ -57,6 +57,8 @@ def verify(e, nested=False):
         uuid.UUID(p['post'])
         if k=='comment' and p['parent'] is not None: uuid.UUID(p['parent'])
         if k=='react' and p['reaction'] not in {'like','unlike'}: raise ValueError('Неизвестная реакция')
+    if k=='mail_comment':
+        if set(p)!={'post','text'} or str(uuid.UUID(p['post']))!=p['post'] or not isinstance(p['text'],str) or not 1<=len(p['text'].strip())<=12000:raise ValueError('Неверный почтовый комментарий.')
     if k=='profile':
         if set(p)!={'name','bio','revision'} or not isinstance(p['name'],str) or len(p['name'])>80 or not isinstance(p['bio'],str) or len(p['bio'])>2000 or type(p['revision']) is not int or not 1<=p['revision']<=9007199254740991:raise ValueError('Неверный профиль.')
     if k=='direct_message':
@@ -119,6 +121,7 @@ def mail(e,to,known=None):
     elif ik=='delete_comment':body='Автор комментария попросил удалить свой комментарий '+ip['comment']+'.'
     elif k=='address_move':body='Socialmail: автор сменил почтовый адрес с '+p['previous']+' на '+e['author']+'. Проверьте цифровую подпись в клиенте.'
     elif k=='history_request':body='Читатель просит поделиться выбранными публикациями из архива. Это добровольно.'
+    elif k=='mail_comment':body='Комментарий почтового читателя (без собственной цифровой подписи), переданный автором записи:\n\n'+p['text']
     elif k=='profile':body='Socialmail: '+p['name']+'\n'+p['bio']
     elif k=='direct_message':m.replace_header('Subject','Socialmail: личное сообщение');body=p['text']
     elif k=='avatar':body='Socialmail: обновление аватара профиля.'

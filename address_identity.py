@@ -44,8 +44,13 @@ def local_move(d,e):
     verify(e)
     old=d['email'];new=e['author']
     if e['kind']!='address_move' or e['payload']['previous']!=old or e['key']!=public(d['secret']) or new in known_addresses(d):raise ValueError('Некорректная смена адреса.')
-    recipients=sorted(a for a in (set(d.get('following',{}))|set(d.get('followers',{}))) if d.get('following',{}).get(a)=='active' or d.get('followers',{}).get(a)=='active')
+    recipients=sorted(a for a in (set(d.get('following',{}))|set(d.get('followers',{}))) if (d.get('following',{}).get(a)=='active' or d.get('followers',{}).get(a)=='active') and a not in d.get('email_readers',{}))
     d.setdefault('address_aliases',{})[old]=new
+    # Plain-mail reply tokens belong to the old mailbox. Require fresh invitations.
+    for a in list(d.get('email_readers',{})):
+        d['followers'].pop(a,None)
+    d['email_readers']={}
+    d['email_comments_pending']={}
     d['email']=new
     d.setdefault('address_moves',{})[old]=e
     d.setdefault('migration_outbox',[]).append({'event':e,'remaining':recipients})

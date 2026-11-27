@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: MPL-2.0
+# SPDX-License-Identifier: MPL-2.0
 """Portable encrypted identity. Never includes mail credentials."""
 import json, os, tempfile
 from pathlib import Path
@@ -9,8 +9,8 @@ from protocol import b64,unb,public,address,verify
 
 MAGIC=b'Socialmail identity v1\x00'
 MAX=100*1024*1024
-IDENTITY_FIELDS=('secret','email','pins','following','followers','friend_groups','address_aliases','address_moves','migration_outbox','appearance')
-ARCHIVE_FIELDS=('events','sent','seen','audiences','post_scopes','history_grants')
+IDENTITY_FIELDS=('secret','email','pins','following','followers','friend_groups','address_aliases','address_moves','migration_outbox','appearance','email_readers')
+ARCHIVE_FIELDS=('events','sent','seen','audiences','post_scopes','history_grants','email_reply_seen','email_comments_pending','mail_comment_readers')
 
 def derive(code,salt):
     return Scrypt(salt=salt,length=32,n=2**17,r=8,p=1).derive(code.encode('utf-8'))
