@@ -11,6 +11,7 @@ import friend_groups as fg
 import lifecycle as life
 import friend_directory as directory
 import avatar_codec
+import social_features as social
 import identity_backup as backup
 import imap_folders
 import rich_content as rich
@@ -72,7 +73,7 @@ def when(e):
 
 class App:
     def __init__(self,root,store_path=None,autoconnect=True):
-        self.root=root; install_paste(root); root.title('Socialmail 0.5.3'); root.geometry('1240x850'); root.minsize(860,600)
+        self.root=root; install_paste(root); root.title('Socialmail 0.6.0'); root.geometry('1240x850'); root.minsize(860,600)
         self.brand_icon=None
         try:
             root.iconbitmap(default=str(ASSETS/'socialmail.ico'))
@@ -86,7 +87,7 @@ class App:
         self.cfg=self.d.get('config',{}); self.transport=None; self.busy=False; self.jobs=queue.Queue()
         self.waiting=[];self.active_job=None;self.completing=False;self.exclusive=False;self.pending_keys=set();self.reconnect_attempts=0
         root.protocol('WM_DELETE_WINDOW',self.close_app)
-        self.page='feed'; self.setup=None; self.photos=[]; self.status=tk.StringVar(value='Нет подключения')
+        self.page='feed'; self.profile_person='';self.chat_person='';self.album_person='';self.album_selected=None; self.setup=None; self.photos=[]; self.status=tk.StringVar(value='Нет подключения')
         style=ttk.Style(root); style.theme_use('clam'); style.configure('TEntry',padding=7,font=FONT)
         head=tk.Frame(root,bg=WHITE,padx=22,pady=9);head.pack(fill='x')
         if self.brand_icon is not None:tk.Label(head,image=self.brand_icon,bg=WHITE,bd=0).pack(side='left',padx=(0,10))
@@ -96,8 +97,8 @@ class App:
         body=tk.Frame(root,bg=BG);body.pack(fill='both',expand=True)
         side=tk.Frame(body,bg=WHITE,width=200,padx=12,pady=16);side.pack(side='left',fill='y');side.pack_propagate(False)
         self.nav={}
-        for key,name in [('feed','⌂   Лента'),('friends','♧   Друзья'),('profile','◉   Мой профиль'),('settings','⚙   Настройки')]:
-            self.nav[key]=button(side,name,lambda p=key:self.show(p));self.nav[key].configure(anchor='w',pady=11);self.nav[key].pack(fill='x',pady=3)
+        for key,name in [('feed','⌂   Лента'),('friends','♧   Друзья'),('messages','✉   Сообщения'),('albums','▧   Фотоальбомы'),('profile','◉   Мой профиль'),('settings','⚙   Настройки')]:
+            self.nav[key]=button(side,name,lambda p=key:self.open_albums() if p=='albums' else self.open_conversation('') if p=='messages' else self.show(p));self.nav[key].configure(anchor='w',pady=11);self.nav[key].pack(fill='x',pady=3)
         button(side,'＋  Написать',self.compose,True).pack(fill='x',pady=(22,0))
         label(side,'Только твои подписки.\nБез рекомендаций.\nБез рекламы.',MUTED,wraplength=180).pack(side='bottom',fill='x')
         area=tk.Frame(body,bg=BG);area.pack(side='left',fill='both',expand=True)
@@ -187,6 +188,8 @@ class App:
         clear(self.content);self.photos=[]
         for k,b in self.nav.items():b.configure(bg=BLUE if k==self.page else BUTTON,fg=ON if k==self.page else INK,activebackground=BLUE if k==self.page else HOVER,activeforeground=ON if k==self.page else INK)
         self.connect_button.configure(text='Почта подключена' if self.transport else 'Подключить почту')
+        unread=sum(e['kind']=='direct_message' and not ident.own(self.d,e) and e['id'] not in self.d['seen'] for e in self.d['events'].values())
+        self.nav['messages'].configure(text='✉   Сообщения'+(' · '+str(unread) if unread else ''))
         getattr(self,'render_'+self.page)()
         self.content.update_idletasks();self.canvas.configure(scrollregion=self.canvas.bbox('all'));self.canvas.yview_moveto(pos)
     def ready(self):
@@ -401,14 +404,19 @@ class App:
             return
         mail=self.transport
         def done(rows):
-            n=bad=0
+            n=bad=0;accepted=[]
             for row in rows:
                 try:
                     e=parse(row.raw)
-                    if e and self.store.receive(e):n+=1
+                    if e and self.store.receive(e):
+                        n+=1
+                        if e['kind']=='accept':accepted.append(e['author'])
                 except Exception:bad+=1
             report=f'Лента обновлена. Новых событий: {n}.'+(f' Отклонено: {bad}.' if bad else '')
             if n:self.show(keep=True)
+            for a in accepted:
+                profile=social.latest_profile(self.d,self.d['email'])
+                if profile and profile['author']==self.d['email']:self.send_profile(profile,[a])
             def finish(extra=''):
                 self.status.set(report+(' '+extra if extra else ''))
                 if self.d.get('auto_share'):self.share_next()
@@ -444,7 +452,7 @@ class App:
             if fail:fail()
             self.status.set('Отправка не подтверждена.');messagebox.showerror('Отправка',self.friendly(ex),parent=self.root)
         k=e['kind'];p=e['payload']
-        key=('send',k,e.get('target'),p.get('post'),p.get('comment')) if k in {'follow','accept','unfollow','history_request','react','delete_post','delete_comment','address_move','friend_permission','friend_list_request','friend_list'} else ('relay',p['event']['id']) if k=='relay' else ('send',e['id'],tuple(rs)) if k=='avatar' else ('send',e['id'])
+        key=('send',k,e.get('target'),p.get('post'),p.get('comment')) if k in {'follow','accept','unfollow','history_request','react','delete_post','delete_comment','address_move','friend_permission','friend_list_request','friend_list'} else ('relay',p['event']['id']) if k=='relay' else ('send',e['id'],tuple(rs)) if k in {'avatar','profile'} else ('send',e['id'])
         def prepare():
             if self.transport is not mail:raise ValueError('Подключение изменилось. Отправка отменена.')
             if any(ident.current(self.d,a)!=a for a in rs):raise ValueError('Адрес получателя изменился. Проверь адрес и отправь заново.')
@@ -679,6 +687,176 @@ class App:
     def dismiss_history(self,e):
         if not self.ready():return
         self.d['seen'].append(e['id']);self.store.save();self.show('friends')
+    def display_name(self,email):
+        return social.name(self.d,email) if email else 'Мой профиль'
+    def send_profile(self,e,readers):
+        if not self.transport:return
+        readers=sorted(set(a for a in readers if social.can_message(self.d,a)))
+        for start in range(0,len(readers),20):
+            batch=readers[start:start+20]
+            def guard(batch=batch):
+                if social.latest_profile(self.d,self.d['email'])!=e or any(not social.can_message(self.d,a) for a in batch):raise ValueError('Профиль или список контактов изменился.')
+            self.deliver(e,batch,lambda ok:None,'Передаю данные профиля…',guard=guard)
+    def edit_profile(self):
+        if not self.ready() or not self.d.get('email'):return
+        old=social.latest_profile(self.d,self.d['email'])
+        w=tk.Toplevel(self.root);w.title('Редактировать профиль');w.geometry('580x430');w.configure(bg=WHITE);w.transient(self.root);w.grab_set()
+        f=tk.Frame(w,bg=WHITE,padx=20,pady=18);f.pack(fill='both',expand=True)
+        label(f,'Имя и информация о себе',size=19,bold=True).pack(fill='x')
+        label(f,'Эти данные будут отправлены подтверждённым контактам. Имя может быть псевдонимом.',MUTED,wraplength=530).pack(fill='x',pady=8)
+        label(f,'Отображаемое имя',bold=True).pack(fill='x')
+        name=ttk.Entry(f);name.pack(fill='x',pady=4)
+        if old:name.insert(0,old['payload']['name'])
+        label(f,'О себе',bold=True).pack(fill='x',pady=(10,4))
+        bio=tk.Text(f,height=7,wrap='word',font=FONT,bg=BG,fg=INK,insertbackground=INK);bio.pack(fill='both',expand=True)
+        if old:bio.insert('1.0',old['payload']['bio'])
+        def save():
+            try:
+                previous=social.latest_profile(self.d,self.d['email'])
+                rev=max(int(datetime.now(timezone.utc).timestamp()*1000000),1+(previous['payload']['revision'] if previous else 0))
+                e=self.store.make('profile',{'name':name.get().strip(),'bio':bio.get('1.0','end-1c').strip(),'revision':rev})
+                self.store.record(e);w.destroy();self.show('profile')
+                self.send_profile(e,fg.contacts(self.d))
+            except Exception as ex:messagebox.showerror('Профиль',str(ex),parent=w)
+        button(f,'Сохранить и поделиться',save,True).pack(anchor='e',pady=10)
+    def resend_profile(self):
+        if not self.require():return
+        e=social.latest_profile(self.d,self.d['email'])
+        if not e:return
+        if e['author']!=self.d['email']:
+            e=self.store.make('profile',{**e['payload'],'revision':e['payload']['revision']+1});self.store.record(e)
+        self.send_profile(e,fg.contacts(self.d))
+    def open_profile(self,email):
+        email=ident.current(self.d,email)
+        if email==self.d['email']:self.show('profile');return
+        self.profile_person=email;self.show('person')
+    def render_person(self):
+        a=self.profile_person;self.title(self.display_name(a))
+        c=self.card();top=tk.Frame(c,bg=WHITE);top.pack(fill='x')
+        self.avatar(top,a,100).pack(side='left',padx=(0,16))
+        info=tk.Frame(top,bg=WHITE);info.pack(side='left',fill='x',expand=True)
+        label(info,self.display_name(a),size=20,bold=True).pack(fill='x')
+        label(info,a,MUTED,wraplength=600).pack(fill='x')
+        e=social.latest_profile(self.d,a)
+        if e and e['payload']['bio']:label(c,e['payload']['bio'],wraplength=680).pack(fill='x',pady=12)
+        actions=tk.Frame(c,bg=WHITE);actions.pack(fill='x',pady=(12,0))
+        if social.can_message(self.d,a):button(actions,'Написать сообщение',lambda:self.open_conversation(a),True).pack(side='left',padx=(0,4))
+        if self.d['following'].get(a)=='active':
+            button(actions,'Друзья',lambda:self.view_directory(a)).pack(side='left',padx=4)
+            button(actions,'Запросить историю',lambda:self.request_history(a)).pack(side='left',padx=4)
+        button(actions,'Фотоальбомы',lambda:self.open_albums(a)).pack(side='left',padx=4)
+        label(c,'Здесь только записи, которые ты уже получил. Общедоступной страницы в интернете нет.',MUTED,wraplength=680,size=10).pack(fill='x',pady=8)
+        for p in social.posts(self.d,a):self.post_card(p)
+    def open_conversation(self,email):
+        self.chat_person=ident.current(self.d,email) if email else '';self.show('messages')
+    def render_messages(self):
+        self.title('Сообщения','Личная переписка через почту. Не сквозное шифрование.')
+        a=self.chat_person
+        c=self.card()
+        if a:
+            button(c,'‹ Все диалоги',lambda:self.open_conversation('')).pack(anchor='w')
+            row=tk.Frame(c,bg=WHITE);row.pack(fill='x',pady=8)
+            self.avatar(row,a,48).pack(side='left',padx=(0,10))
+            button(row,self.display_name(a),lambda:self.open_profile(a)).pack(side='left')
+            if social.can_message(self.d,a):button(row,'Написать',lambda:self.compose_message(a),True).pack(side='right')
+            else:label(c,'Новые сообщения доступны только подтверждённым контактам.',MUTED,wraplength=650).pack(fill='x')
+            events=social.conversation(self.d,a)
+            unread=[e['id'] for e in events if not ident.own(self.d,e) and e['id'] not in self.d['seen']]
+            if unread:
+                self.d['seen'].extend(unread);self.store.save()
+                count=sum(e['kind']=='direct_message' and not ident.own(self.d,e) and e['id'] not in self.d['seen'] for e in self.d['events'].values())
+                self.nav['messages'].configure(text='✉   Сообщения'+(' · '+str(count) if count else ''))
+            for e in events:
+                own=ident.own(self.d,e)
+                r=tk.Frame(self.content,bg=BG);r.pack(fill='x',pady=4)
+                b=tk.Frame(r,bg=COMMENT if own else WHITE,padx=14,pady=9);b.pack(side='right' if own else 'left',fill='x')
+                label(b,('Я' if own else self.display_name(a))+' · '+when(e),MUTED,bg=COMMENT if own else WHITE,size=10,bold=True).pack(fill='x')
+                label(b,e['payload']['text'],bg=COMMENT if own else WHITE,wraplength=540).pack(fill='x',pady=(4,0))
+            if not events:label(c,'Пока нет сообщений.',MUTED).pack(fill='x',pady=5)
+            return
+        people={a for a in fg.contacts(self.d) if social.can_message(self.d,a)}
+        for e in self.d['events'].values():
+            if e['kind']=='direct_message':
+                a=ident.current(self.d,e['target'] if ident.own(self.d,e) else e['author'])
+                if a!=self.d['email']:people.add(a)
+        if not people:label(c,'После подтверждения подписки здесь появятся контакты для переписки.',MUTED,wraplength=650).pack(fill='x')
+        chats=[(a,social.conversation(self.d,a)) for a in people]
+        chats.sort(key=lambda x:(x[1][-1]['time'] if x[1] else '',x[0]),reverse=True)
+        for a,events in chats:
+            row=tk.Frame(c,bg=WHITE);row.pack(fill='x',pady=6)
+            self.avatar(row,a,42).pack(side='left',padx=(0,10))
+            info=tk.Frame(row,bg=WHITE);info.pack(side='left',fill='x',expand=True)
+            unread=sum(not ident.own(self.d,e) and e['id'] not in self.d['seen'] for e in events)
+            button(info,self.display_name(a)+(' · '+str(unread)+' новых' if unread else ''),lambda a=a:self.open_conversation(a)).pack(anchor='w')
+            if events:label(info,events[-1]['payload']['text'][:110],MUTED,size=10,wraplength=580).pack(fill='x')
+    def compose_message(self,a):
+        if not self.require() or not social.can_message(self.d,a):return
+        w=tk.Toplevel(self.root);w.title('Сообщение · '+self.display_name(a));w.geometry('600x340');w.transient(self.root);w.configure(bg=WHITE);w.grab_set()
+        f=tk.Frame(w,bg=WHITE,padx=18,pady=16);f.pack(fill='both',expand=True)
+        label(f,'Кому: '+self.display_name(a),size=16,bold=True).pack(fill='x')
+        label(f,a+' · только этому адресату',MUTED).pack(fill='x',pady=5)
+        body=tk.Text(f,wrap='word',font=FONT,bg=BG,fg=INK,insertbackground=INK);body.pack(fill='both',expand=True,pady=5);body.focus_set()
+        def send():
+            if not self.require() or not social.can_message(self.d,a):return
+            try:e=self.store.make('direct_message',{'text':body.get('1.0','end-1c').strip()},a)
+            except ValueError as ex:messagebox.showwarning('Сообщение',str(ex),parent=w);return
+            def guard():
+                if not social.can_message(self.d,a):raise ValueError('Связь с контактом изменилась.')
+            def unlock():
+                if w.winfo_exists():submit.configure(state='normal')
+            def done(ok):
+                if ok:
+                    self.store.record(e)
+                    if w.winfo_exists():w.destroy()
+                    self.open_conversation(a)
+                else:unlock()
+            submit.configure(state='disabled')
+            if not self.deliver(e,[a],done,'Отправляю сообщение…',unlock,guard):unlock()
+        submit=button(f,'Отправить',send,True);submit.pack(anchor='e',pady=6)
+    def open_albums(self,email=None,album=None):
+        self.album_person=ident.current(self.d,email or self.d['email']);self.album_selected=album;self.show('albums')
+    def new_album(self,name=None):
+        if not self.require():return
+        if name is None:name=simpledialog.askstring('Фотоальбом','Название альбома',parent=self.root)
+        if name is None:return
+        name=name.strip()
+        if not 1<=len(name)<=100:messagebox.showwarning('Фотоальбом','Название: от 1 до 100 символов.',parent=self.root);return
+        self.compose('image',album=name)
+    def photo_view(self,b):
+        from PIL import Image,ImageTk
+        w=tk.Toplevel(self.root);w.title(b.get('caption') or 'Фотография');w.configure(bg=WHITE);w.transient(self.root)
+        im=Image.open(io.BytesIO(rich.image_bytes(b)));im.thumbnail((max(240,min(1000,w.winfo_screenwidth()-100)),max(240,min(850,w.winfo_screenheight()-180))))
+        photo=ImageTk.PhotoImage(im,master=w);pic=tk.Label(w,image=photo,bg=WHITE);pic.photo=photo;pic.pack(padx=12,pady=12)
+        if b.get('caption'):label(w,b['caption'],wraplength=780).pack(fill='x',padx=12,pady=8)
+    def render_albums(self):
+        from PIL import Image,ImageTk
+        a=self.album_person or self.d['email'];selected=self.album_selected;own=a==self.d['email']
+        self.title('Фотоальбомы' if own else 'Фотоальбомы · '+self.display_name(a))
+        c=self.card();albums=social.albums(self.d,a)
+        if selected is not None:
+            button(c,'‹ Все альбомы',lambda:self.open_albums(a)).pack(anchor='w')
+            label(c,selected,size=18,bold=True).pack(fill='x',pady=8)
+            if own:button(c,'＋ Добавить фотографии',lambda:self.new_album(selected),True).pack(anchor='w')
+        elif own:button(c,'＋ Создать фотоальбом',self.new_album,True).pack(anchor='w')
+        if not albums:label(c,'Пока нет фотографий.',MUTED).pack(fill='x',pady=8)
+        groups=[(selected,albums.get(selected,[]))] if selected is not None else list(albums.items())
+        def thumbnail(parent,b,size=(210,150)):
+            with Image.open(io.BytesIO(rich.image_bytes(b))) as im:
+                im.thumbnail(size);ph=ImageTk.PhotoImage(im.copy(),master=parent)
+            self.photos.append(ph);return ph
+        for name,posts in groups:
+            photos=[b for p in posts for b in p['payload']['blocks'] if b['type']=='image']
+            if not photos:continue
+            if selected is None:
+                card=self.card();ph=thumbnail(card,photos[0],(240,150))
+                btn=tk.Button(card,image=ph,bg=WHITE,bd=0,command=lambda n=name:self.open_albums(a,n),cursor='hand2');btn.pack(side='left',padx=(0,14))
+                button(card,name+' · '+str(len(photos))+' фото',lambda n=name:self.open_albums(a,n)).pack(side='left')
+            else:
+                card=self.card();grid=tk.Frame(card,bg=WHITE);grid.pack(fill='x')
+                for i,b in enumerate(photos):
+                    cell=tk.Frame(grid,bg=WHITE,padx=4,pady=6);cell.grid(row=i//3,column=i%3,sticky='n')
+                    ph=thumbnail(cell,b,(190,140));tk.Button(cell,image=ph,bg=WHITE,bd=0,command=lambda b=b:self.photo_view(b),cursor='hand2').pack()
+                    if b['caption']:label(cell,b['caption'],MUTED,size=10,wraplength=190).pack(fill='x')
     def avatar_event(self,email):
         email=ident.current(self.d,email)
         own=email==self.d.get('email')
@@ -735,8 +913,9 @@ class App:
         top=tk.Frame(c,bg=WHITE);top.pack(fill='x')
         self.avatar(top,p['author']).pack(side='left',padx=(0,12))
         meta=tk.Frame(top,bg=WHITE);meta.pack(side='left',fill='x',expand=True)
-        label(meta,('Я · ' if own else '')+p['author'],bold=True).pack(fill='x')
+        author=button(meta,('Я · ' if own else '')+self.display_name(p['author']),lambda:self.open_profile(p['author']));author.configure(anchor='w',padx=0,pady=2,bg=WHITE);author.pack(fill='x')
         label(meta,when(p),MUTED,size=10).pack(fill='x',pady=(2,0))
+        if p['payload'].get('album'):button(meta,'Фотоальбом: '+p['payload']['album'],lambda:self.open_albums(p['author'],p['payload']['album'])).pack(anchor='w')
         if own:
             button(top,'Удалить',lambda:self.delete_post(p)).pack(side='right')
             scope=self.d.get('post_scopes',{}).get(p['id'],{})
@@ -760,7 +939,7 @@ class App:
         if own and self.pending(p):button(row,'Поделиться ответами',lambda:self.share_next(p)).pack(side='right')
         for e in comments:
             r=tk.Frame(c,bg=COMMENT,padx=10,pady=7);r.pack(fill='x',pady=3)
-            label(r,e['author']+'  ·  '+when(e),MUTED,COMMENT,size=10,bold=True).pack(fill='x')
+            label(r,self.display_name(e['author'])+'  ·  '+when(e),MUTED,COMMENT,size=10,bold=True).pack(fill='x')
             label(r,e['payload']['text'],bg=COMMENT,wraplength=610).pack(fill='x')
             actions=tk.Frame(r,bg=COMMENT);actions.pack(fill='x')
             button(actions,'Ответить',lambda q=e:self.comment(p,q['id'])).pack(side='right')
@@ -806,11 +985,11 @@ class App:
                 photo=ImageTk.PhotoImage(im);self.photos.append(photo);tk.Label(parent,image=photo,bg=WHITE).pack(fill='x',pady=5)
             self.status.set('Фото загружено.')
         self.work('Загружаю фото…',task,done)
-    def compose(self,initial=None):
+    def compose(self,initial=None,album=None):
         if not self.require():return
         w=tk.Toplevel(self.root);w.title('Новая публикация · Socialmail');w.geometry('920x720');w.minsize(790,520);w.configure(bg=WHITE);w.transient(self.root);w.grab_set()
         f=tk.Frame(w,bg=WHITE,padx=18,pady=15);f.pack(fill='both',expand=True)
-        label(f,'Новая публикация',size=20,bold=True).pack(fill='x')
+        label(f,'Фотоальбом: '+album if album else 'Новая публикация',size=20,bold=True).pack(fill='x')
         label(f,'Добавляй блоки после выбранного, меняй порядок стрелками.',MUTED,size=10).pack(fill='x',pady=(3,4))
         editor=Editor(self,w,f,PALETTES[self.current_theme])
         label(f,'Кто увидит публикацию?',bold=True).pack(fill='x',pady=(8,4))
@@ -838,7 +1017,11 @@ class App:
                 mode,name=choices[audience.current()];rs=fg.recipients(self.d,mode,name)
                 if rs!=shown:
                     update_audience();messagebox.showinfo('Аудитория','Состав получателей изменился. Проверь список и нажми ещё раз.',parent=w);return
-                e=self.store.make('post',rich.payload(editor.blocks()))
+                payload=rich.payload(editor.blocks())
+                if album is not None:
+                    if not any(b['type']=='image' for b in payload.get('blocks',[])):raise ValueError('Добавь хотя бы одну фотографию.')
+                    payload['album']=album
+                e=self.store.make('post',payload)
                 def done(ok):
                     if rs and not ok:
                         if w.winfo_exists():publish.configure(state='normal')
@@ -847,7 +1030,8 @@ class App:
                     self.d.setdefault('post_scopes',{})[e['id']]={'mode':mode,'group':name}
                     self.store.record(e)
                     if w.winfo_exists():w.destroy()
-                    self.show('feed')
+                    if album:self.open_albums(self.d['email'],album)
+                    else:self.show('feed')
                 publish.configure(state='disabled')
                 def unlock():
                     if w.winfo_exists():publish.configure(state='normal')
@@ -982,7 +1166,8 @@ class App:
             row=tk.Frame(c,bg=WHITE);row.pack(fill='x',pady=4)
             self.avatar(row,a,34).pack(side='left',padx=(0,8))
             left=tk.Frame(row,bg=WHITE);left.pack(side='left',fill='x',expand=True)
-            label(left,a+(' · ждём подтверждения' if s=='pending' else ''),wraplength=350).pack(fill='x')
+            button(left,self.display_name(a)+(' · ждём подтверждения' if s=='pending' else ''),lambda addr=a:self.open_profile(addr)).pack(anchor='w')
+            if self.display_name(a)!=a:label(left,a,MUTED,size=10,wraplength=350).pack(fill='x')
             names=[n for n in fg.groups(self.d) if a in fg.members(self.d,n)]
             if names:label(left,' · '.join(names),MUTED,size=10,wraplength=350).pack(fill='x')
             button(row,'Отписаться',lambda addr=a:self.unfollow(addr)).pack(side='right')
@@ -1018,6 +1203,8 @@ class App:
         def done(ok):
             if ok:
                 self.store.pin(e);self.d['followers'][a]='active';self.d['seen'].append(e['id']);self.store.save();self.show('friends')
+                profile=social.latest_profile(self.d,self.d['email'])
+                if profile and profile['author']==self.d['email']:self.send_profile(profile,[a])
                 av=self.avatar_event(self.d['email'])
                 if av and av['author']==self.d['email'] and av['payload']['image']:self.send_avatar(av,[a])
         self.deliver(reply,[a],done)
@@ -1047,9 +1234,15 @@ class App:
         c=self.card();top=tk.Frame(c,bg=WHITE);top.pack(fill='x')
         self.avatar(top,self.d['email'] or 'Я',96).pack(side='left',padx=(0,16))
         info=tk.Frame(top,bg=WHITE);info.pack(side='left',fill='x',expand=True)
-        label(info,self.d['email'] or 'Почта ещё не подключена',size=18,bold=True).pack(fill='x')
+        label(info,self.display_name(self.d['email']) if self.d['email'] else 'Почта ещё не подключена',size=18,bold=True).pack(fill='x')
+        if self.d['email']:label(info,self.d['email'],MUTED).pack(fill='x')
+        profile=social.latest_profile(self.d,self.d['email'])
+        if profile and profile['payload']['bio']:label(c,profile['payload']['bio'],wraplength=680).pack(fill='x',pady=8)
         if self.d['email']:
-            button(info,'Выбрать аватар',self.choose_avatar,True).pack(anchor='w',pady=4)
+            button(info,'Редактировать профиль',self.edit_profile,True).pack(anchor='w',pady=4)
+            if profile:button(info,'Обновить профиль у друзей',self.resend_profile).pack(anchor='w',pady=3)
+            button(info,'Выбрать аватар',self.choose_avatar).pack(anchor='w',pady=4)
+            button(info,'Фотоальбомы',lambda:self.open_albums()).pack(anchor='w',pady=3)
             if self.avatar_event(self.d['email']):
                 button(info,'Убрать аватар',lambda:self.choose_avatar(True)).pack(anchor='w',pady=3)
                 button(info,'Обновить аватар у друзей',self.resend_avatar).pack(anchor='w',pady=3)

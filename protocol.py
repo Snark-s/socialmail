@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: MPL-2.0
+# SPDX-License-Identifier: MPL-2.0
 import base64, json, uuid, re
 from datetime import datetime, timezone
 from email.message import EmailMessage
@@ -10,7 +10,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.exceptions import InvalidSignature
 
 MIME='application/vnd.socialmail.event+json' # experimental, not registered
-KINDS={'follow','accept','unfollow','post','comment','relay','react','delete_post','delete_comment','history_request','address_move','friend_permission','friend_list_request','friend_list','avatar'}
+KINDS={'follow','accept','unfollow','post','comment','relay','react','delete_post','delete_comment','history_request','address_move','friend_permission','friend_list_request','friend_list','avatar','profile','direct_message'}
 LIMIT=65536
 import rich_content as rich
 import avatar_codec
@@ -40,22 +40,27 @@ def verify(e, nested=False):
     if datetime.fromisoformat(e['time']).utcoffset() is None: raise ValueError('Нет часового пояса')
     p=e['payload']; k=e['kind']
     if not isinstance(p,dict): raise ValueError('Некорректные данные')
-    if k in {'follow','accept','unfollow','comment','react','delete_comment','history_request','friend_permission','friend_list_request','friend_list'}:
+    if k in {'follow','accept','unfollow','comment','react','delete_comment','history_request','friend_permission','friend_list_request','friend_list','direct_message'}:
         if address(e['target'])!=e['target']: raise ValueError('Нет адресата')
     elif 'target' in e: raise ValueError('Лишний адресат')
     if k in {'follow','accept','unfollow','history_request','friend_list_request'} and p: raise ValueError('Лишние данные')
     if k in {'post','comment'}:
         if not isinstance(p['text'],str) or (not extended and len(p['text'])>12000):raise ValueError('Длина текста')
     if k=='post':
-        if set(p)!=({'text','media','blocks'} if extended else {'text','media'}) or not isinstance(p['media'],list) or len(p['media'])>10 or any(not isinstance(u,str) or not u.startswith('https://') or len(u)>2048 for u in p['media']): raise ValueError('Неверные медиа')
+        if set(p)!=({'text','media','blocks'}|({'album'} if 'album' in p else set()) if extended else {'text','media'}) or not isinstance(p['media'],list) or len(p['media'])>10 or any(not isinstance(u,str) or not u.startswith('https://') or len(u)>2048 for u in p['media']): raise ValueError('Неверные медиа')
     if extended:
         rich.validate(p['blocks'])
+        if 'album' in p and (not isinstance(p['album'],str) or not 1<=len(p['album'].strip())<=100 or p['album']!=p['album'].strip() or not any(b['type']=='image' for b in p['blocks'])):raise ValueError('Неверный фотоальбом.')
         if p['media'] or p['text']!=rich.plain_text(p['blocks']):raise ValueError('Текст не соответствует блокам.')
     if k in {'comment','react'}:
         if set(p)!=({'text','post','parent'} if k=='comment' else {'post','reaction'}): raise ValueError('Неверный ответ')
         uuid.UUID(p['post'])
         if k=='comment' and p['parent'] is not None: uuid.UUID(p['parent'])
         if k=='react' and p['reaction'] not in {'like','unlike'}: raise ValueError('Неизвестная реакция')
+    if k=='profile':
+        if set(p)!={'name','bio','revision'} or not isinstance(p['name'],str) or len(p['name'])>80 or not isinstance(p['bio'],str) or len(p['bio'])>2000 or type(p['revision']) is not int or not 1<=p['revision']<=9007199254740991:raise ValueError('Неверный профиль.')
+    if k=='direct_message':
+        if set(p)!={'text'} or not isinstance(p['text'],str) or not 1<=len(p['text'].strip())<=12000 or e['target']==e['author']:raise ValueError('Неверное личное сообщение.')
     if k=='avatar':avatar_codec.validate(p)
     if k=='friend_permission':
         if set(p)!={'allow'} or type(p['allow']) is not bool:raise ValueError('Неверное разрешение')
@@ -114,6 +119,8 @@ def mail(e,to,known=None):
     elif ik=='delete_comment':body='Автор комментария попросил удалить свой комментарий '+ip['comment']+'.'
     elif k=='address_move':body='Socialmail: автор сменил почтовый адрес с '+p['previous']+' на '+e['author']+'. Проверьте цифровую подпись в клиенте.'
     elif k=='history_request':body='Читатель просит поделиться выбранными публикациями из архива. Это добровольно.'
+    elif k=='profile':body='Socialmail: '+p['name']+'\n'+p['bio']
+    elif k=='direct_message':m.replace_header('Subject','Socialmail: личное сообщение');body=p['text']
     elif k=='avatar':body='Socialmail: обновление аватара профиля.'
     elif k=='friend_permission':body='Разрешение на показ адреса в списке друзей: '+('да' if p['allow'] else 'нет')+'.'
     elif k=='friend_list_request':body='Читатель просит показать разрешённый список друзей.'

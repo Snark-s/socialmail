@@ -38,9 +38,12 @@ class Editor:
     def add_kind(self,kind):
         try:
             if kind=='image':
-                file=filedialog.askopenfilename(parent=self.window,title='Добавить изображение',filetypes=[('Изображения','*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff *.gif'),('Все файлы','*.*')])
-                if not file:return
-                b=rich.encode_image(file)
+                files=filedialog.askopenfilenames(parent=self.window,title='Добавить фотографии',filetypes=[('Изображения','*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff *.gif'),('Все файлы','*.*')])
+                if not files:return
+                blocks=[rich.encode_image(file) for file in files]
+                rich.validate(self.blocks()+blocks)
+                for b in blocks:self.add(b)
+                return
             elif kind in ('link','image_url'):
                 u=simpledialog.askstring(NAMES[kind],'HTTPS-адрес',parent=self.window)
                 if not u:return

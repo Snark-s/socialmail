@@ -43,6 +43,9 @@ class Store:
             if old and (old['kind']!='post' or ident.current(d,old['author'])!=a or old['key']!=e['key']):return False
         elif k=='history_request':
             if d['followers'].get(a)!='active' or d['pins'].get(a)!=e['key']:return False
+        elif k in {'profile','direct_message'}:
+            if e['author']!=a or d['pins'].get(a)!=e['key'] or (d['following'].get(a)!='active' and d['followers'].get(a)!='active'):return False
+            if k=='direct_message' and e.get('target')!=me:return False
         elif k=='avatar':
             if e['author']!=a or d['following'].get(a)!='active' or d['pins'].get(a)!=e['key']:return False
         elif k=='friend_permission':

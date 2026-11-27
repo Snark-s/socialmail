@@ -55,3 +55,6 @@ Contributions are welcome: file an issue for protocol ambiguities or propose an 
 
 ## 0.5.3 additions
 See the latest section of [SPEC.md](SPEC.md) for signed avatars and consent-based friend-list snapshots. `avatar_codec.py` validates embedded profile images; `friend_directory.py` implements explicit permissions. A new reader does not get earlier group posts automatically: group history requires current group membership and a deliberate author selection. [FAQ](FAQ.md) explains the end-user implications.
+
+## 0.6.0 additions
+The latest SPEC.md section defines signed `profile`, `direct_message`, and optional rich-post `album`. `social_features.py` implements local projections and contact authorization. Direct messages must never be relayed or included in post history. Album titles travel with individual posts; no server-side catalog or album-wide access grant exists. Tests: `test_social_features.py`, `smoke_social_pages.py`.
